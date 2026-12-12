@@ -7,6 +7,13 @@ import json, sqlite3, os
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone, timedelta
 from compliance_rules import validate_gstin, calculate_gst_breakdown, match_gstr2b, get_compliance_calendar
+from rbac_auth import (
+    VerifiedCaller,
+    is_approver_role,
+    is_tool_allowed,
+    require_mcp_auth,
+    resolve_canonical_role,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
@@ -24,7 +31,7 @@ def verify_tenant_access(conn: sqlite3.Connection, tenant_id: str, actor_role: O
     row = conn.execute("SELECT id FROM businesses WHERE id=?", (tenant_id,)).fetchone()
     if not row:
         raise SecurityPolicyException(f"Tenant isolation error: Business '{tenant_id}' does not exist or access denied.")
-    if actor_role and actor_role not in ["owner", "manager", "staff"]:
+    if actor_role is not None and resolve_canonical_role(actor_role) is None:
         raise SecurityPolicyException(f"Authorization error: Role '{actor_role}' does not have sufficient permissions.")
 
 # ==============================================================================
@@ -82,16 +89,15 @@ MCP_TOOL_DEFINITIONS = [
     },
     {
         "name": "approve_purchase_order",
-        "description": "Maker-checker approval: Authorizes or rejects a draft purchase order. Restricted to owner or manager.",
+        "description": "Maker-checker approval: Authorizes or rejects a draft purchase order. Restricted to verified super_admin or finance roles derived from the Bearer token.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "tenant_id": {"type": "string"},
                 "order_id": {"type": "string"},
-                "action": {"type": "string", "enum": ["approve", "reject"]},
-                "approver_role": {"type": "string", "description": "Role of approving user"}
+                "action": {"type": "string", "enum": ["approve", "reject"]}
             },
-            "required": ["tenant_id", "order_id", "action", "approver_role"]
+            "required": ["tenant_id", "order_id", "action"]
         }
     },
     {
@@ -138,11 +144,23 @@ MCP_TOOL_DEFINITIONS = [
 # MCP Tool Execution Functions
 # ==============================================================================
 
-def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+def execute_mcp_tool(
+    tool_name: str,
+    arguments: Dict[str, Any],
+    *,
+    actor_role: Optional[str] = None,
+    actor_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    canonical_role = resolve_canonical_role(actor_role)
+    if not canonical_role or not is_tool_allowed(canonical_role, tool_name):
+        raise SecurityPolicyException(
+            f"Authorization error: Role '{actor_role}' is not permitted to invoke tool '{tool_name}'."
+        )
+
     with get_db() as conn:
         tenant_id = arguments.get("tenant_id")
         if tenant_id:
-            verify_tenant_access(conn, tenant_id)
+            verify_tenant_access(conn, tenant_id, actor_role=canonical_role)
 
         if tool_name == "get_inventory_summary":
             low_only = arguments.get("low_stock_only", False)
@@ -216,13 +234,17 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
         elif tool_name == "approve_purchase_order":
             order_id = arguments["order_id"]
             action = arguments["action"]
-            role = arguments.get("approver_role", "")
 
-            if role not in ["owner", "manager"]:
-                return {
-                    "success": False,
-                    "error": f"Security Policy Violation: Approvals require 'owner' or 'manager' role. Actor has '{role}'."
-                }
+            # Never trust caller-supplied approver_role; derive exclusively from verified token role.
+            if "approver_role" in arguments:
+                raise SecurityPolicyException(
+                    "Security Policy Violation: Client-supplied 'approver_role' is forbidden; approver role is derived strictly from the verified Bearer token."
+                )
+
+            if not is_approver_role(canonical_role):
+                raise SecurityPolicyException(
+                    f"Security Policy Violation: Approvals require 'super_admin' or 'finance' role. Actor has '{canonical_role}'."
+                )
 
             row = conn.execute("SELECT * FROM purchase_orders WHERE id=? AND business_id=?", (order_id, tenant_id)).fetchone()
             if not row:
@@ -233,14 +255,14 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
             now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 "INSERT INTO audit_log (id, business_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ("aud_" + str(int(datetime.now(timezone.utc).timestamp())), tenant_id, f"PO_{new_status.upper()}", "purchase_order", order_id, json.dumps({"role": role}), now_iso)
+                ("aud_" + str(int(datetime.now(timezone.utc).timestamp())), tenant_id, f"PO_{new_status.upper()}", "purchase_order", order_id, json.dumps({"role": canonical_role, "actor_id": actor_id}), now_iso)
             )
             conn.commit()
             return {
                 "success": True,
                 "order_id": order_id,
                 "status": new_status,
-                "approved_by_role": role
+                "approved_by_role": canonical_role
             }
 
         elif tool_name == "validate_gst_invoice":
@@ -283,7 +305,7 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
 # Model Context Protocol (MCP) Router & AI Plugin Gateway
 # ==============================================================================
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 mcp_router = APIRouter(tags=["Model Context Protocol (MCP) & External AI Integration"])
@@ -304,7 +326,7 @@ def get_ai_plugin_manifest():
         "name_for_model": "dukaanmitra_business_os",
         "description_for_human": "Manage retail store inventory, record Udhaar Khata, and run WhatsApp marketing using DukaanMitra.",
         "description_for_model": "Plugin and MCP toolset allowing users to manage MSME retail shops. Supports checking stockouts, recording voice/text Khata udhaar, running supplier Mandi price arbitrage, and sending WhatsApp offers via DukaanMitra.",
-        "auth": {"type": "none"},
+        "auth": {"type": "service_http", "authorization_type": "bearer"},
         "api": {
             "type": "openapi",
             "url": "https://api.dukaanmitra.in/openapi.json"
@@ -365,13 +387,34 @@ def list_mcp_tools():
     }
 
 @mcp_router.post("/api/v1/mcp/tools/call")
-def call_mcp_tool(body: McpToolCallRequest):
+def call_mcp_tool(
+    body: McpToolCallRequest,
+    caller: VerifiedCaller = Depends(require_mcp_auth),
+):
     """Executes a tool call submitted by Gemini, ChatGPT, Claude or Antigravity."""
+    if not is_tool_allowed(caller.canonical_role, body.tool_name):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Role '{caller.canonical_role}' is not authorized to invoke tool '{body.tool_name}'.",
+        )
+
+    if body.tool_name == "approve_purchase_order" and "approver_role" in body.arguments:
+        raise HTTPException(
+            status_code=403,
+            detail="Client-supplied 'approver_role' is forbidden; approver role is derived strictly from the verified Bearer token.",
+        )
+
+    if caller.tenant_id and "tenant_id" in body.arguments and body.arguments["tenant_id"] != caller.tenant_id and caller.canonical_role != "super_admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Tenant isolation error: caller token is not authorized for the requested tenant_id.",
+        )
+
     try:
         # Check Core Brain tools
         if body.tool_name in ["get_magic_insights", "record_voice_transaction", "get_supplier_mandi_arbitrage"]:
             import core_brain
-            tenant_id = body.arguments.get("tenant_id", "default")
+            tenant_id = body.arguments.get("tenant_id") or caller.tenant_id or "default"
             with get_db() as conn:
                 if body.tool_name == "get_magic_insights":
                     reorders = core_brain.CoreBrainEngine.detect_urgent_reorders(conn, tenant_id)
@@ -397,13 +440,20 @@ def call_mcp_tool(body: McpToolCallRequest):
                     arb = core_brain.SupplierRateAnalyzer.analyze_margins_and_savings(conn, tenant_id)
                     return {"content": [{"type": "text", "text": json.dumps(arb, ensure_ascii=False)}]}
 
-        res = execute_mcp_tool(body.tool_name, body.arguments)
+        res = execute_mcp_tool(
+            body.tool_name,
+            body.arguments,
+            actor_role=caller.canonical_role,
+            actor_id=caller.sub,
+        )
         return {
             "content": [{
                 "type": "text",
                 "text": json.dumps(res, ensure_ascii=False)
             }]
         }
+    except SecurityPolicyException as spe:
+        raise HTTPException(status_code=403, detail=str(spe))
     except Exception as e:
         return {
             "isError": True,

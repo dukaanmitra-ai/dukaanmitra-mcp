@@ -1,0 +1,225 @@
+{
+  "version": "1.0.0",
+  "schema": "dukaanmitra.rbac.contract.v1",
+  "defaultPolicy": "deny",
+  "canonicalRoles": [
+    "super_admin",
+    "sales_rep",
+    "delivery_lead",
+    "finance",
+    "client"
+  ],
+  "legacyRoleMigrationMap": {
+    "admin": "super_admin",
+    "superadmin": "super_admin",
+    "developer": "super_admin",
+    "franchise_admin": "finance",
+    "owner": "finance",
+    "manager": "finance",
+    "operations": "delivery_lead",
+    "operator": "delivery_lead",
+    "staff": "sales_rep",
+    "support": "sales_rep",
+    "customer": "client",
+    "merchant": "client"
+  },
+  "services": {
+    "mitraOsExpress": {
+      "super_admin": [
+        "shop:read",
+        "shop:update",
+        "shop:delete",
+        "ledger:read",
+        "ledger:write",
+        "customer:read",
+        "customer:write",
+        "insights:read",
+        "insights:delete",
+        "ai:invoke",
+        "ai:approve_action",
+        "whatsapp:send",
+        "billing:manage",
+        "admin:metrics",
+        "admin:shops"
+      ],
+      "finance": [
+        "shop:read",
+        "shop:update",
+        "ledger:read",
+        "ledger:write",
+        "customer:read",
+        "customer:write",
+        "insights:read",
+        "insights:delete",
+        "ai:invoke",
+        "ai:approve_action",
+        "whatsapp:send",
+        "billing:manage",
+        "admin:metrics"
+      ],
+      "delivery_lead": [
+        "shop:read",
+        "shop:update",
+        "ledger:read",
+        "ledger:write",
+        "customer:read",
+        "customer:write",
+        "insights:read",
+        "ai:invoke",
+        "whatsapp:send"
+      ],
+      "sales_rep": [
+        "shop:read",
+        "ledger:read",
+        "ledger:write",
+        "customer:read",
+        "customer:write",
+        "insights:read",
+        "ai:invoke"
+      ],
+      "client": [
+        "shop:read",
+        "customer:read",
+        "insights:read"
+      ]
+    },
+    "mitraOsSandbox": {
+      "agents": {
+        "super_admin": [
+          "inventory",
+          "procurement",
+          "pricing",
+          "marketing",
+          "shopping",
+          "credit_recovery"
+        ],
+        "finance": [
+          "inventory",
+          "procurement",
+          "pricing",
+          "marketing",
+          "shopping",
+          "credit_recovery"
+        ],
+        "delivery_lead": [
+          "inventory",
+          "procurement",
+          "pricing",
+          "marketing",
+          "shopping"
+        ],
+        "sales_rep": [
+          "inventory",
+          "marketing",
+          "shopping"
+        ],
+        "client": [
+          "shopping"
+        ]
+      },
+      "approverRoles": [
+        "super_admin",
+        "finance"
+      ]
+    },
+    "dukaanmitraMcp": {
+      "tools": {
+        "super_admin": [
+          "get_inventory_summary",
+          "detect_stockout_risk",
+          "create_purchase_order_draft",
+          "approve_purchase_order",
+          "validate_gst_invoice",
+          "reconcile_gstr2b",
+          "get_compliance_deadlines",
+          "get_magic_insights",
+          "record_voice_transaction",
+          "get_supplier_mandi_arbitrage"
+        ],
+        "finance": [
+          "get_inventory_summary",
+          "detect_stockout_risk",
+          "create_purchase_order_draft",
+          "approve_purchase_order",
+          "validate_gst_invoice",
+          "reconcile_gstr2b",
+          "get_compliance_deadlines",
+          "get_magic_insights",
+          "record_voice_transaction",
+          "get_supplier_mandi_arbitrage"
+        ],
+        "delivery_lead": [
+          "get_inventory_summary",
+          "detect_stockout_risk",
+          "create_purchase_order_draft",
+          "get_compliance_deadlines",
+          "get_magic_insights",
+          "record_voice_transaction",
+          "get_supplier_mandi_arbitrage"
+        ],
+        "sales_rep": [
+          "get_inventory_summary",
+          "detect_stockout_risk",
+          "create_purchase_order_draft",
+          "get_magic_insights",
+          "record_voice_transaction"
+        ],
+        "client": [
+          "get_compliance_deadlines"
+        ]
+      },
+      "approverRoles": [
+        "super_admin",
+        "finance"
+      ]
+    },
+    "aiQr": {
+      "super_admin": [
+        "io:export",
+        "admin:rebuild",
+        "admin:dashboard",
+        "brand:manage",
+        "brand:read"
+      ],
+      "finance": [
+        "io:export",
+        "brand:manage",
+        "brand:read"
+      ],
+      "delivery_lead": [
+        "brand:manage",
+        "brand:read"
+      ],
+      "sales_rep": [
+        "brand:manage",
+        "brand:read"
+      ],
+      "client": [
+        "brand:read"
+      ]
+    },
+    "whatsappGateway": {
+      "super_admin": [
+        "session:read",
+        "session:qr",
+        "session:pair",
+        "message:send",
+        "webhook:simulate"
+      ],
+      "finance": [
+        "session:read"
+      ],
+      "delivery_lead": [
+        "session:read",
+        "session:qr",
+        "session:pair",
+        "message:send"
+      ],
+      "sales_rep": [
+        "session:read",
+        "message:send"
+      ],
+      "client": []
+    }
+  }
+}
