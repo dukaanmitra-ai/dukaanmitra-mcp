@@ -1,6 +1,6 @@
 """
 AUTO-GENERATED FILE — DO NOT EDIT MANUALLY
-Source: rbac-policy.json (v1.0.0, sha256:fa0f617bc4ed1883)
+Source: rbac-policy.json (v1.0.0, sha256:911afef1d7bf083e)
 Regenerate via: python3 scripts/generate_rbac.py
 """
 
@@ -75,7 +75,7 @@ TOOL_POLICIES: Dict[str, Dict[str, Any]] = {
     },
     "approve_purchase_order": {
         "access": "write",
-        "allowed_roles": frozenset({"client", "finance", "manager", "merchant", "owner", "super_admin", "superadmin"}),
+        "allowed_roles": frozenset({"finance", "manager", "owner", "super_admin", "superadmin"}),
         "requires_human_approval": True,
         "max_per_minute": 10,
     },

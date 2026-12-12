@@ -166,8 +166,8 @@ class TestStatelessMcpDispatch(unittest.TestCase):
             mcp_server.DB_PATH = nonexistent_db
 
             valid_args = {
-                "supplier_gstin": "27AABCU9603R1ZM",
-                "recipient_gstin": "29AABCU9603R1ZK",
+                "supplier_gstin": "27AABCU9603R1ZN",
+                "recipient_gstin": "29AABCU9603R1ZJ",
                 "taxable_value": 1000.0,
                 "gst_rate": 18.0,
             }

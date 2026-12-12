@@ -28,7 +28,9 @@
     "shop:update",
     "shop:delete",
     "ledger:read",
+    "ledger:propose",
     "ledger:write",
+    "ledger:approve",
     "customer:read",
     "customer:write",
     "insights:read",
@@ -37,8 +39,11 @@
     "ai:approve_action",
     "whatsapp:send",
     "billing:manage",
+    "sales:metrics",
+    "fulfillment:manage",
     "admin:metrics",
-    "admin:shops"
+    "admin:shops",
+    "claims:sync"
   ],
   "rolePermissions": {
     "super_admin": [
@@ -46,7 +51,9 @@
       "shop:update",
       "shop:delete",
       "ledger:read",
+      "ledger:propose",
       "ledger:write",
+      "ledger:approve",
       "customer:read",
       "customer:write",
       "insights:read",
@@ -55,12 +62,17 @@
       "ai:approve_action",
       "whatsapp:send",
       "billing:manage",
+      "sales:metrics",
+      "fulfillment:manage",
       "admin:metrics",
-      "admin:shops"
+      "admin:shops",
+      "claims:sync"
     ],
     "finance": [
       "shop:read",
       "ledger:read",
+      "ledger:propose",
+      "ledger:approve",
       "customer:read",
       "insights:read",
       "ai:invoke",
@@ -71,10 +83,10 @@
     ],
     "sales_rep": [
       "shop:read",
-      "ledger:read",
       "customer:read",
       "insights:read",
       "ai:invoke",
+      "sales:metrics",
       "admin:metrics",
       "admin:shops"
     ],
@@ -83,12 +95,14 @@
       "customer:read",
       "insights:read",
       "ai:invoke",
+      "fulfillment:manage",
       "admin:shops"
     ],
     "client": [
       "shop:read",
       "shop:update",
       "ledger:read",
+      "ledger:propose",
       "ledger:write",
       "customer:read",
       "customer:write",
@@ -188,13 +202,11 @@
       "access": "write",
       "allowedCanonicalRoles": [
         "super_admin",
-        "finance",
-        "client"
+        "finance"
       ],
-      "excludedLegacyRoles": [
-        "staff"
-      ],
+      "excludedLegacyRoles": [],
       "extraLegacyRoles": [
+        "owner",
         "manager"
       ],
       "requiresHumanApproval": true,
