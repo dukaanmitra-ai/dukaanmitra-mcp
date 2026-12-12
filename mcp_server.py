@@ -3,7 +3,7 @@ DukaanMitra MCP Tool Gateway & Agent Interface (Phase 3.7 Hardened)
 Implements Model Context Protocol (MCP) typed tools with:
 - Verified signed server identity context (never trusts client-supplied tenant_id or approver_role)
 - Explicit tool permission registry (read/write classification & allowed roles)
-- Human-approval enforcement for sensitive write tools
+- Human-approval enforcement & draft-only conflict guards for sensitive write tools
 - Rate limiting, prompt-injection defense, and audit logging
 """
 import base64
@@ -56,6 +56,10 @@ _RATE_BUCKETS: Dict[str, List[float]] = {}
 
 
 def get_db():
+    if DB_PATH != ":memory:":
+        parent_dir = os.path.dirname(os.path.abspath(DB_PATH))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
@@ -69,10 +73,10 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS businesses(
               id TEXT PRIMARY KEY,
-              name TEXT NOT NULL,
-              kind TEXT NOT NULL,
+              name TEXT,
+              kind TEXT NOT NULL DEFAULT 'retail',
               currency TEXT NOT NULL DEFAULT 'INR',
-              created_at TEXT NOT NULL
+              created_at TEXT
             );
             CREATE TABLE IF NOT EXISTS products(
               id TEXT PRIMARY KEY,
@@ -83,13 +87,13 @@ def init_db() -> None:
               unit TEXT NOT NULL DEFAULT 'pcs',
               quantity REAL NOT NULL DEFAULT 0,
               reorder_level REAL NOT NULL DEFAULT 0,
-              cost_price REAL,
-              selling_price REAL,
+              cost_price REAL DEFAULT 0,
+              selling_price REAL DEFAULT 0,
               batch TEXT,
               expiry_date TEXT,
               attributes_json TEXT NOT NULL DEFAULT '{}',
-              created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL,
+              created_at TEXT,
+              updated_at TEXT,
               FOREIGN KEY(business_id) REFERENCES businesses(id)
             );
             CREATE INDEX IF NOT EXISTS idx_products_business ON products(business_id);
@@ -98,7 +102,7 @@ def init_db() -> None:
               business_id TEXT NOT NULL,
               supplier_name TEXT NOT NULL,
               items_json TEXT NOT NULL,
-              total_amount REAL NOT NULL,
+              total_amount REAL NOT NULL DEFAULT 0,
               status TEXT NOT NULL DEFAULT 'draft',
               created_at TEXT NOT NULL,
               updated_at TEXT,
@@ -112,16 +116,22 @@ def init_db() -> None:
               entity_type TEXT NOT NULL,
               entity_id TEXT,
               details_json TEXT NOT NULL DEFAULT '{}',
-              created_at TEXT NOT NULL
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(business_id) REFERENCES businesses(id)
             );
             """
         )
+        conn.commit()
 
 
 class SecurityPolicyException(Exception):
     def __init__(self, message: str, status_code: int = 403):
         super().__init__(message)
         self.status_code = status_code
+
+
+class ConflictError(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -266,7 +276,7 @@ def _write_mcp_audit(
     entity_id: Optional[str],
     details: Dict[str, Any],
 ) -> None:
-    audit_id = f"aud_{uuid.uuid4().hex[:16]}"
+    audit_id = f"aud_{uuid.uuid4().hex}"
     details_json = json.dumps(details, ensure_ascii=False)
     created_at = datetime.now(timezone.utc).isoformat()
     try:
@@ -465,6 +475,7 @@ def execute_mcp_tool(
                     "reorder_level": p["reorder_level"],
                     "shortfall": shortfall,
                     "recommended_reorder_qty": shortfall + (p["reorder_level"] * 2),
+                    "evidence": f"Current stock ({p['quantity']}) has reached or fallen below safety stock ({p['reorder_level']}).",
                 })
             return {
                 "tenant_id": tenant_id,
@@ -486,14 +497,22 @@ def execute_mcp_tool(
                     raise SecurityPolicyException("Item quantity must be > 0 and cost >= 0.", status_code=400)
                 total_amount += qty * cost
 
-            po_id = f"po_{uuid.uuid4().hex[:12]}"
+            po_id = f"po_{uuid.uuid4().hex}"
             now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 "INSERT INTO purchase_orders (id, business_id, supplier_name, items_json, total_amount, status, created_at) "
                 "VALUES (?, ?, ?, ?, ?, 'draft', ?)",
                 (po_id, tenant_id, supplier, json.dumps(items), total_amount, now_iso),
             )
-            _write_mcp_audit(conn, tenant_id, context.uid, "PO_DRAFT_CREATED", "purchase_order", po_id, {"total": total_amount})
+            _write_mcp_audit(
+                conn,
+                tenant_id,
+                context.uid,
+                "PO_DRAFT_CREATED",
+                "purchase_order",
+                po_id,
+                {"total": total_amount, "supplier": supplier},
+            )
             conn.commit()
             return {
                 "order_id": po_id,
@@ -517,11 +536,21 @@ def execute_mcp_tool(
             if not row:
                 raise SecurityPolicyException("Purchase order not found for authorized tenant.", status_code=404)
 
+            if row["status"] != "draft":
+                raise ConflictError(
+                    f"Purchase order '{order_id}' cannot be {action}d because its status is '{row['status']}' (only 'draft' orders can be modified)."
+                )
+
             new_status = "approved" if action == "approve" else "rejected"
-            conn.execute(
-                "UPDATE purchase_orders SET status=? WHERE id=? AND business_id=?",
+            cursor = conn.execute(
+                "UPDATE purchase_orders SET status=? WHERE id=? AND business_id=? AND status='draft'",
                 (new_status, order_id, tenant_id),
             )
+            if cursor.rowcount == 0:
+                raise ConflictError(
+                    f"Purchase order '{order_id}' could not be updated because it is no longer in 'draft' status."
+                )
+
             _write_mcp_audit(
                 conn,
                 tenant_id,
@@ -640,7 +669,13 @@ def call_mcp_tool(
                 "text": json.dumps(res, ensure_ascii=False),
             }]
         }
+    except HTTPException:
+        raise
     except SecurityPolicyException as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
         raise HTTPException(status_code=500, detail="MCP tool execution failed.")

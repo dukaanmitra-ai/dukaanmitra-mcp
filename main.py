@@ -5,7 +5,7 @@ from mcp_server import init_db, mcp_router
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app: FastAPI):
     init_db()
     yield
 
