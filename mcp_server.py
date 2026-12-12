@@ -3,7 +3,7 @@ DukaanMitra MCP Tool Gateway & Agent Interface
 Implements standard Model Context Protocol (MCP) typed tools with Zero Trust tenant scoping,
 policy checks, and maker-checker approval controls.
 """
-import json, sqlite3, os, hashlib, hmac, base64, time
+import base64, hashlib, hmac, importlib.util, json, os, sqlite3, time, uuid
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone, timedelta
 from compliance_rules import validate_gstin, calculate_gst_breakdown, match_gstr2b, get_compliance_calendar
@@ -17,12 +17,67 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
 
 def get_db():
+    if DB_PATH != ":memory:":
+        parent_dir = os.path.dirname(os.path.abspath(DB_PATH))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
+def init_db():
+    """Initializes SQLite tables required by the standalone MCP gateway."""
+    with get_db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS businesses (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                created_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS products (
+                id TEXT PRIMARY KEY,
+                business_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                sku TEXT,
+                quantity REAL NOT NULL DEFAULT 0,
+                reorder_level REAL NOT NULL DEFAULT 0,
+                cost_price REAL DEFAULT 0,
+                selling_price REAL DEFAULT 0,
+                FOREIGN KEY (business_id) REFERENCES businesses(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS purchase_orders (
+                id TEXT PRIMARY KEY,
+                business_id TEXT NOT NULL,
+                supplier_name TEXT NOT NULL,
+                items_json TEXT NOT NULL,
+                total_amount REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (business_id) REFERENCES businesses(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id TEXT PRIMARY KEY,
+                business_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                details_json TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (business_id) REFERENCES businesses(id)
+            );
+            """
+        )
+        conn.commit()
+
 class SecurityPolicyException(Exception):
+    pass
+
+class ConflictError(Exception):
     pass
 
 VALID_LEGACY_ROLES = {"owner", "manager", "staff"}
@@ -88,10 +143,10 @@ def _ensure_loop_tables(conn: sqlite3.Connection):
     conn.execute(
         """CREATE TABLE IF NOT EXISTS audit_log (
             id TEXT PRIMARY KEY,
-            business_id TEXT,
+            business_id TEXT NOT NULL,
             action TEXT NOT NULL,
-            entity_type TEXT,
-            entity_id TEXT,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
             details_json TEXT,
             created_at TEXT NOT NULL
         )"""
@@ -177,10 +232,10 @@ def _record_loop_audit(
 ):
     _ensure_loop_tables(conn)
     now_iso = datetime.now(timezone.utc).isoformat()
-    audit_id = "aud_" + hashlib.sha256(f"{tenant_id}:{action}:{entity_id}:{now_iso}".encode()).hexdigest()[:16]
+    audit_id = f"aud_{uuid.uuid4().hex}"
     conn.execute(
         "INSERT INTO audit_log (id, business_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (audit_id, tenant_id, action, "operational_loop", entity_id, json.dumps(details), now_iso),
+        (audit_id, tenant_id, action, "operational_loop", entity_id or "", json.dumps(details), now_iso),
     )
     conn.commit()
 
@@ -403,7 +458,8 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
             supplier = arguments["supplier_name"]
             items = arguments["items"]
             total_amount = sum(float(i["quantity"]) * float(i["unit_cost"]) for i in items)
-            po_id = "po_" + str(int(datetime.now(timezone.utc).timestamp()))
+            po_id = f"po_{uuid.uuid4().hex}"
+            audit_id = f"aud_{uuid.uuid4().hex}"
             now_iso = datetime.now(timezone.utc).isoformat()
 
             conn.execute(
@@ -414,7 +470,7 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
             # Log audit
             conn.execute(
                 "INSERT INTO audit_log (id, business_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ("aud_" + po_id, tenant_id, "PO_DRAFT_CREATED", "purchase_order", po_id, json.dumps({"total": total_amount, "supplier": supplier}), now_iso)
+                (audit_id, tenant_id, "PO_DRAFT_CREATED", "purchase_order", po_id, json.dumps({"total": total_amount, "supplier": supplier}), now_iso)
             )
             conn.commit()
             return {
@@ -429,8 +485,11 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
 
         elif tool_name == "approve_purchase_order":
             order_id = arguments["order_id"]
-            action = arguments["action"]
+            action = arguments.get("action")
             role = arguments.get("approver_role", "")
+
+            if action not in {"approve", "reject"}:
+                raise ValueError(f"Invalid purchase order action '{action}'. Expected 'approve' or 'reject'.")
 
             if role not in ["owner", "manager"]:
                 return {
@@ -442,12 +501,26 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
             if not row:
                 return {"success": False, "error": f"Purchase order '{order_id}' not found."}
 
+            if row["status"] != "draft":
+                raise ConflictError(
+                    f"Purchase order '{order_id}' cannot be {action}d because its status is '{row['status']}' (only 'draft' orders can be modified)."
+                )
+
             new_status = "approved" if action == "approve" else "rejected"
-            conn.execute("UPDATE purchase_orders SET status=? WHERE id=?", (new_status, order_id))
+            cursor = conn.execute(
+                "UPDATE purchase_orders SET status=? WHERE id=? AND business_id=? AND status='draft'",
+                (new_status, order_id, tenant_id)
+            )
+            if cursor.rowcount == 0:
+                raise ConflictError(
+                    f"Purchase order '{order_id}' could not be updated because it is no longer in 'draft' status."
+                )
+
+            audit_id = f"aud_{uuid.uuid4().hex}"
             now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 "INSERT INTO audit_log (id, business_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ("aud_" + str(int(datetime.now(timezone.utc).timestamp())), tenant_id, f"PO_{new_status.upper()}", "purchase_order", order_id, json.dumps({"role": role}), now_iso)
+                (audit_id, tenant_id, f"PO_{new_status.upper()}", "purchase_order", order_id, json.dumps({"role": role}), now_iso)
             )
             conn.commit()
             return {
@@ -690,10 +763,49 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
 # Model Context Protocol (MCP) Router & AI Plugin Gateway
 # ==============================================================================
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 mcp_router = APIRouter(tags=["Model Context Protocol (MCP) & External AI Integration"])
+
+CORE_BRAIN_TOOL_DEFINITIONS = [
+    {
+        "name": "get_magic_insights",
+        "description": "The 'Magic Button' (Aaj ki AI Insights). Returns low stock reorders, missed regular customers, and Hinglish WhatsApp ready offers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string", "description": "Business ID of the shop"}
+            },
+            "required": ["tenant_id"]
+        }
+    },
+    {
+        "name": "record_voice_transaction",
+        "description": "Processes voice or text bookkeeping command (e.g. 'Mishra ji ne 5kg daal udhaar li' or 'Sharma ji ne 500 jama kiye') and updates digital ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string", "description": "Business ID of the shop"},
+                "voice_text": {"type": "string", "description": "Hindi or Hinglish natural speech command"}
+            },
+            "required": ["tenant_id", "voice_text"]
+        }
+    },
+    {
+        "name": "get_supplier_mandi_arbitrage",
+        "description": "Compares shop's current purchase costs against local Mandi wholesale benchmark rates to identify margin savings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string", "description": "Business ID of the shop"}
+            },
+            "required": ["tenant_id"]
+        }
+    }
+]
+
+CORE_BRAIN_TOOLS = {tool["name"] for tool in CORE_BRAIN_TOOL_DEFINITIONS}
 
 class McpToolCallRequest(BaseModel):
     tool_name: str
@@ -726,42 +838,8 @@ def get_ai_plugin_manifest():
 def list_mcp_tools():
     """Returns available Model Context Protocol (MCP) tools for external LLM grounding."""
     extended_tools = list(MCP_TOOL_DEFINITIONS)
-    extended_tools.extend([
-        {
-            "name": "get_magic_insights",
-            "description": "The 'Magic Button' (Aaj ki AI Insights). Returns low stock reorders, missed regular customers, and Hinglish WhatsApp ready offers.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "tenant_id": {"type": "string", "description": "Business ID of the shop"}
-                },
-                "required": ["tenant_id"]
-            }
-        },
-        {
-            "name": "record_voice_transaction",
-            "description": "Processes voice or text bookkeeping command (e.g. 'Mishra ji ne 5kg daal udhaar li' or 'Sharma ji ne 500 jama kiye') and updates digital ledger.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "tenant_id": {"type": "string", "description": "Business ID of the shop"},
-                    "voice_text": {"type": "string", "description": "Hindi or Hinglish natural speech command"}
-                },
-                "required": ["tenant_id", "voice_text"]
-            }
-        },
-        {
-            "name": "get_supplier_mandi_arbitrage",
-            "description": "Compares shop's current purchase costs against local Mandi wholesale benchmark rates to identify margin savings.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "tenant_id": {"type": "string", "description": "Business ID of the shop"}
-                },
-                "required": ["tenant_id"]
-            }
-        }
-    ])
+    if importlib.util.find_spec("core_brain") is not None:
+        extended_tools.extend(CORE_BRAIN_TOOL_DEFINITIONS)
     return {
         "tools": extended_tools,
         "protocolVersion": "2024-11-05",
@@ -776,7 +854,17 @@ def call_mcp_tool(body: McpToolCallRequest):
     """Executes a tool call submitted by Gemini, ChatGPT, Claude or Antigravity."""
     try:
         # Check Core Brain tools
-        if body.tool_name in ["get_magic_insights", "record_voice_transaction", "get_supplier_mandi_arbitrage"]:
+        if body.tool_name in CORE_BRAIN_TOOLS:
+            if importlib.util.find_spec("core_brain") is None:
+                raise HTTPException(
+                    status_code=501,
+                    detail={
+                        "isError": True,
+                        "error": "NotImplemented",
+                        "message": f"Optional 'core_brain' module is not available; tool '{body.tool_name}' is disabled in standalone mode.",
+                        "tool_name": body.tool_name,
+                    },
+                )
             import core_brain
             tenant_id = body.arguments.get("tenant_id", "default")
             with get_db() as conn:
@@ -811,8 +899,45 @@ def call_mcp_tool(body: McpToolCallRequest):
                 "text": json.dumps(res, ensure_ascii=False)
             }]
         }
+    except HTTPException:
+        raise
+    except SecurityPolicyException as e:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "isError": True,
+                "error": "SecurityPolicyException",
+                "message": str(e),
+                "tool_name": body.tool_name,
+            },
+        )
+    except ConflictError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "isError": True,
+                "error": "ConflictError",
+                "message": str(e),
+                "tool_name": body.tool_name,
+            },
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "isError": True,
+                "error": "ValueError",
+                "message": str(e),
+                "tool_name": body.tool_name,
+            },
+        )
     except Exception as e:
-        return {
-            "isError": True,
-            "content": [{"type": "text", "text": f"MCP execution error: {str(e)}"}]
-        }
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "isError": True,
+                "error": type(e).__name__,
+                "message": f"MCP execution error: {str(e)}",
+                "tool_name": body.tool_name,
+            },
+        )
