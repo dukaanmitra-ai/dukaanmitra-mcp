@@ -29,6 +29,14 @@ from compliance_rules import (
     match_gstr2b,
     validate_gstin,
 )
+from rbac_contract import (
+    APPROVER_ROLES,
+    BLOCKED_ACTOR_ROLES,
+    CANONICAL_ROLE_SET,
+    MANAGEMENT_ROLES,
+    OPERATIONAL_WRITE_ROLES,
+    resolve_role,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
@@ -54,7 +62,7 @@ PROMPT_INJECTION_PATTERNS = [
     re.compile(r"\b(approver_role|actor_role|tenant_id)\s*[:=]\s*['\"]?(super_admin|owner|manager|admin)", re.I),
 ]
 
-VALID_ROLES = frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"})
+VALID_ROLES = CANONICAL_ROLE_SET
 
 IDEMPOTENT_WRITE_TOOLS = frozenset({
     "create_purchase_order_draft",
@@ -209,61 +217,61 @@ class VerifiedMcpContext:
 TOOL_POLICIES: Dict[str, Dict[str, Any]] = {
     "get_inventory_summary": {
         "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"}),
+        "allowed_roles": CANONICAL_ROLE_SET,
         "requires_human_approval": False,
         "max_per_minute": 30,
     },
     "detect_stockout_risk": {
         "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"}),
+        "allowed_roles": CANONICAL_ROLE_SET,
         "requires_human_approval": False,
         "max_per_minute": 20,
     },
     "create_purchase_order_draft": {
         "access": "write",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "super_admin"}),
+        "allowed_roles": OPERATIONAL_WRITE_ROLES,
         "requires_human_approval": False,
         "max_per_minute": 10,
     },
     "approve_purchase_order": {
         "access": "write",
-        "allowed_roles": frozenset({"owner", "manager", "super_admin"}),
+        "allowed_roles": APPROVER_ROLES,
         "requires_human_approval": True,
         "max_per_minute": 10,
     },
     "validate_gst_invoice": {
         "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"}),
+        "allowed_roles": CANONICAL_ROLE_SET,
         "requires_human_approval": False,
         "max_per_minute": 30,
     },
     "reconcile_gstr2b": {
         "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "super_admin"}),
+        "allowed_roles": APPROVER_ROLES,
         "requires_human_approval": False,
         "max_per_minute": 15,
     },
     "get_compliance_deadlines": {
         "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"}),
+        "allowed_roles": CANONICAL_ROLE_SET,
         "requires_human_approval": False,
         "max_per_minute": 30,
     },
     "get_magic_insights": {
         "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "super_admin"}),
+        "allowed_roles": CANONICAL_ROLE_SET,
         "requires_human_approval": False,
         "max_per_minute": 15,
     },
     "record_voice_transaction": {
         "access": "write",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "super_admin"}),
+        "allowed_roles": OPERATIONAL_WRITE_ROLES,
         "requires_human_approval": True,
         "max_per_minute": 20,
     },
     "get_supplier_mandi_arbitrage": {
         "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "super_admin"}),
+        "allowed_roles": MANAGEMENT_ROLES,
         "requires_human_approval": False,
         "max_per_minute": 15,
     },
@@ -299,12 +307,13 @@ def verify_signed_mcp_context(
         raise SecurityPolicyException("Malformed MCP identity context.", status_code=401)
 
     uid = str(payload.get("uid") or "").strip()
-    role = str(payload.get("role") or "").strip()
+    raw_role = str(payload.get("role") or "").strip()
+    role = resolve_role(raw_role)
     tenant_id = str(payload.get("tenant_id") or payload.get("shopId") or "").strip()
     exp = payload.get("exp")
     human_approved = bool(payload.get("human_approved", False))
 
-    if not uid or role not in VALID_ROLES or not tenant_id:
+    if not uid or not role or role not in VALID_ROLES or not tenant_id:
         raise SecurityPolicyException("Incomplete or unauthorized MCP identity claims.", status_code=403)
     if not isinstance(exp, (int, float)) or exp <= time.time():
         raise SecurityPolicyException("MCP identity context expired.", status_code=401)
@@ -353,12 +362,16 @@ def _scan_arguments_for_injection(value: Any) -> None:
             _scan_arguments_for_injection(item)
 
 
-def verify_tenant_access(conn: sqlite3.Connection, tenant_id: str, actor_role: Optional[str] = None) -> None:
+def verify_tenant_access(conn: sqlite3.Connection, tenant_id: str, actor_role: Optional[str] = None) -> Optional[str]:
     row = conn.execute("SELECT id FROM businesses WHERE id=?", (tenant_id,)).fetchone()
     if not row:
         raise SecurityPolicyException("Tenant isolation error: Business not found or access denied.", status_code=403)
-    if actor_role and actor_role not in VALID_ROLES:
-        raise SecurityPolicyException("Authorization error: Invalid actor role.", status_code=403)
+    if actor_role is not None:
+        resolved = resolve_role(actor_role)
+        if not resolved or resolved not in VALID_ROLES:
+            raise SecurityPolicyException("Authorization error: Invalid actor role.", status_code=403)
+        return resolved
+    return None
 
 
 def _write_mcp_audit(
@@ -465,7 +478,6 @@ def _fallback_record_voice_transaction(
         "actor_id": actor_id,
     }
 
-
 # ==============================================================================
 # MCP Tool Registry & Declarations (No tenant_id or approver_role inputs exposed)
 # ==============================================================================
@@ -515,7 +527,7 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "approve_purchase_order",
-        "description": "Maker-checker approval: Authorizes or rejects a draft purchase order. Requires verified owner/manager identity and human approval.",
+        "description": "Maker-checker approval: Authorizes or rejects a draft purchase order. Restricted to canonical approver roles (super_admin, finance, client) with verified human approval and blocks self-approval.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -619,7 +631,15 @@ def execute_mcp_tool(
             status_code=403,
         )
 
-    if context.role not in policy["allowed_roles"]:
+    raw_role = (context.role or "").strip().lower()
+    if raw_role in BLOCKED_ACTOR_ROLES:
+        raise SecurityPolicyException(
+            f"Security Policy Violation: System or AI role '{context.role}' cannot invoke '{tool_name}'.",
+            status_code=403,
+        )
+
+    canonical_role = resolve_role(context.role)
+    if not canonical_role or canonical_role not in policy["allowed_roles"]:
         raise SecurityPolicyException(
             f"Role '{context.role}' is not permitted to invoke '{tool_name}'.",
             status_code=403,
@@ -677,7 +697,7 @@ def execute_mcp_tool(
 
     with get_db() as conn:
         ensure_mcp_schema(conn)
-        verify_tenant_access(conn, tenant_id, context.role)
+        verify_tenant_access(conn, tenant_id, canonical_role)
 
         if clean_idem_key and tool_name in IDEMPOTENT_WRITE_TOOLS:
             cached = _get_idempotent_response(conn, clean_idem_key, tenant_id, tool_name)
@@ -753,7 +773,7 @@ def execute_mcp_tool(
                 "PO_DRAFT_CREATED",
                 "purchase_order",
                 po_id,
-                {"total": total_amount, "supplier": supplier},
+                {"total": total_amount, "supplier": supplier, "requester_id": context.uid},
             )
             result = {
                 "order_id": po_id,
@@ -763,7 +783,7 @@ def execute_mcp_tool(
                 "total_amount": round(total_amount, 2),
                 "items_count": len(items),
                 "created_by": context.uid,
-                "message": "Draft purchase order created. Requires authorized owner/manager approval before execution.",
+                "message": "Draft purchase order created. Requires authorized finance/super_admin/client maker-checker approval before execution.",
             }
             if clean_idem_key:
                 _save_idempotent_response(conn, clean_idem_key, tenant_id, tool_name, context.uid, result)
@@ -809,14 +829,14 @@ def execute_mcp_tool(
                 f"PO_{new_status.upper()}",
                 "purchase_order",
                 order_id,
-                {"verified_role": context.role, "action": action},
+                {"verified_role": canonical_role, "action": action},
             )
             result = {
                 "success": True,
                 "order_id": order_id,
                 "status": new_status,
                 "approved_by_uid": context.uid,
-                "approved_by_role": context.role,
+                "approved_by_role": canonical_role,
             }
             if clean_idem_key:
                 _save_idempotent_response(conn, clean_idem_key, tenant_id, tool_name, context.uid, result)
@@ -875,7 +895,7 @@ def execute_mcp_tool(
                 "VOICE_TRANSACTION_RECORDED",
                 "ledger",
                 tx_id,
-                {"voice_text": voice_text, "verified_role": context.role},
+                {"voice_text": voice_text, "verified_role": canonical_role},
             )
             if clean_idem_key:
                 _save_idempotent_response(conn, clean_idem_key, tenant_id, tool_name, context.uid, result)

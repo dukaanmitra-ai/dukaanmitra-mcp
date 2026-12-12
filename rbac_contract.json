@@ -1,0 +1,221 @@
+{
+  "version": "1.0.0",
+  "canonicalRoles": [
+    "super_admin",
+    "sales_rep",
+    "delivery_lead",
+    "finance",
+    "client"
+  ],
+  "legacyRoleAliases": {
+    "owner": "client",
+    "merchant": "client",
+    "superadmin": "super_admin",
+    "manager": "delivery_lead",
+    "franchise_admin": "delivery_lead",
+    "operations": "delivery_lead",
+    "staff": "sales_rep",
+    "support": "sales_rep",
+    "viewer": "sales_rep"
+  },
+  "sandboxAgentAllowlist": {
+    "super_admin": [
+      "inventory",
+      "procurement",
+      "pricing",
+      "marketing",
+      "shopping",
+      "credit_recovery"
+    ],
+    "finance": [
+      "inventory",
+      "procurement",
+      "pricing",
+      "marketing",
+      "shopping",
+      "credit_recovery"
+    ],
+    "client": [
+      "inventory",
+      "procurement",
+      "pricing",
+      "marketing",
+      "shopping",
+      "credit_recovery"
+    ],
+    "delivery_lead": [
+      "inventory",
+      "procurement",
+      "pricing",
+      "marketing",
+      "shopping"
+    ],
+    "sales_rep": [
+      "inventory",
+      "marketing",
+      "shopping"
+    ]
+  },
+  "approverRoles": [
+    "super_admin",
+    "finance",
+    "client"
+  ],
+  "operationalWriteRoles": [
+    "super_admin",
+    "finance",
+    "delivery_lead",
+    "sales_rep",
+    "client"
+  ],
+  "managementRoles": [
+    "super_admin",
+    "finance",
+    "delivery_lead",
+    "client"
+  ],
+  "storeOwnerRoles": [
+    "super_admin",
+    "client"
+  ],
+  "adminOnlyRoles": [
+    "super_admin"
+  ],
+  "crossTenantReadRoles": [
+    "super_admin",
+    "delivery_lead"
+  ],
+  "makerCheckerRules": {
+    "allowSelfApproval": false,
+    "blockedActorRoles": [
+      "bot",
+      "ai",
+      "system"
+    ],
+    "approvalMandatedAgents": [
+      "pricing",
+      "procurement",
+      "credit_recovery"
+    ]
+  },
+  "routePermissions": {
+    "coreEngine": {
+      "storeRead": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "sales_rep",
+        "client"
+      ],
+      "storeCrossTenantRead": [
+        "super_admin",
+        "delivery_lead"
+      ],
+      "storeWrite": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "sales_rep",
+        "client"
+      ],
+      "storeOwnerMutation": [
+        "super_admin",
+        "client"
+      ]
+    },
+    "dukaanInNext": {
+      "authenticatedApi": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "sales_rep",
+        "client"
+      ],
+      "crossTenantApi": [
+        "super_admin"
+      ]
+    },
+    "mitraOsWeb": {
+      "protectedRoutes": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "sales_rep",
+        "client"
+      ],
+      "adminOnlyRoutes": [
+        "super_admin"
+      ]
+    },
+    "aiServices": {
+      "productsWrite": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "sales_rep",
+        "client"
+      ],
+      "stockMovements": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "sales_rep",
+        "client"
+      ],
+      "knowledgeWrite": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "client"
+      ],
+      "actionConfirm": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "client"
+      ],
+      "proposalDecision": [
+        "super_admin",
+        "finance",
+        "client"
+      ],
+      "sandboxApprovalDecision": [
+        "super_admin",
+        "finance",
+        "client"
+      ]
+    },
+    "mcp": {
+      "tenantRead": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "sales_rep",
+        "client"
+      ],
+      "draftPurchaseOrder": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "sales_rep",
+        "client"
+      ],
+      "approvePurchaseOrder": [
+        "super_admin",
+        "finance",
+        "client"
+      ],
+      "reconcileGstr2b": [
+        "super_admin",
+        "finance",
+        "client"
+      ],
+      "supplierMandiArbitrage": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "client"
+      ]
+    }
+  }
+}

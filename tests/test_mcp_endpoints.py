@@ -227,7 +227,7 @@ class TestHardenedMcpGateway(unittest.TestCase):
         self.assertIn("create_purchase_order_draft", staff_names)
         self.assertIn("record_voice_transaction", staff_names)
 
-        # Franchise admin gets read-only subset, never approve_purchase_order or writes
+        # Franchise admin (aliases to delivery_lead) cannot list approver-only tools
         res_fa = self.client.get(
             "/api/v1/mcp/tools/list",
             headers=make_signed_headers(uid="u_fa", role="franchise_admin"),
@@ -235,9 +235,9 @@ class TestHardenedMcpGateway(unittest.TestCase):
         self.assertEqual(res_fa.status_code, 200)
         fa_names = {t["name"] for t in res_fa.json()["tools"]}
         self.assertNotIn("approve_purchase_order", fa_names)
-        self.assertNotIn("create_purchase_order_draft", fa_names)
-        self.assertNotIn("record_voice_transaction", fa_names)
+        self.assertNotIn("reconcile_gstr2b", fa_names)
         self.assertIn("get_inventory_summary", fa_names)
+        self.assertIn("get_supplier_mandi_arbitrage", fa_names)
 
     def test_05_forbidden_override_keys_rejected_on_all_ten_tools(self):
         headers = make_signed_headers(role="super_admin", human_approved=True)
