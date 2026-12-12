@@ -1,0 +1,49 @@
+name: DukaanMitra MCP CI & Security Gates
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security-gates:
+    name: Central Security Gates
+    uses: dukaanmitra-ai/Dukaanmitra.in/.github/workflows/reusable-security-gates.yml@10090cb2d9cb4bf3d3516434d8b6168ba3ca2a59
+    with:
+      run_secret_scan: true
+      run_actions_pin_check: true
+      python_audit_files: 'requirements.txt'
+
+  test:
+    name: Python Test Suite
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest httpx
+
+      - name: Run Tests
+        run: pytest tests/ -v

@@ -69,61 +69,64 @@ class TestMcpRbacContract(unittest.TestCase):
                 mcp_server.verify_tenant_access(conn, "nonexistent_tenant", actor_role="client")
 
     def test_03_purchase_order_draft_and_maker_checker_approval(self):
-        # Client creates draft PO
+        # Client creates draft PO using verified server context
+        client_ctx = mcp_server.VerifiedMcpContext(
+            uid="usr_client_1",
+            role="client",
+            tenant_id="tenant_a",
+            human_approved=True,
+        )
         draft = mcp_server.execute_mcp_tool(
             "create_purchase_order_draft",
             {
-                "tenant_id": "tenant_a",
-                "actor_id": "usr_client_1",
-                "actor_role": "client",
                 "supplier_name": "Metro Wholesale",
                 "items": [{"product_id": "p1", "quantity": 10, "unit_cost": 50}],
             },
+            context=client_ctx,
         )
         order_id = draft["order_id"]
         self.assertEqual(draft["status"], "draft")
+        self.assertEqual(draft["created_by"], "usr_client_1")
 
-        # sales_rep and delivery_lead cannot approve PO
+        # sales_rep, delivery_lead, bot, and system cannot approve PO
         for forbidden_role in ("sales_rep", "delivery_lead", "bot", "system"):
+            forbidden_ctx = mcp_server.VerifiedMcpContext(
+                uid="usr_other",
+                role=forbidden_role,
+                tenant_id="tenant_a",
+                human_approved=True,
+            )
             with self.assertRaises(mcp_server.SecurityPolicyException):
                 mcp_server.execute_mcp_tool(
                     "approve_purchase_order",
-                    {
-                        "tenant_id": "tenant_a",
-                        "order_id": order_id,
-                        "action": "approve",
-                        "approver_role": forbidden_role,
-                        "approver_id": "usr_other",
-                    },
+                    {"order_id": order_id, "action": "approve"},
+                    context=forbidden_ctx,
                 )
 
         # Client cannot self-approve their own draft PO
         with self.assertRaises(mcp_server.SecurityPolicyException):
             mcp_server.execute_mcp_tool(
                 "approve_purchase_order",
-                {
-                    "tenant_id": "tenant_a",
-                    "order_id": order_id,
-                    "action": "approve",
-                    "approver_role": "client",
-                    "approver_id": "usr_client_1",
-                },
+                {"order_id": order_id, "action": "approve"},
+                context=client_ctx,
             )
 
         # Finance approves cleanly
+        finance_ctx = mcp_server.VerifiedMcpContext(
+            uid="usr_finance_1",
+            role="finance",
+            tenant_id="tenant_a",
+            human_approved=True,
+        )
         approved = mcp_server.execute_mcp_tool(
             "approve_purchase_order",
-            {
-                "tenant_id": "tenant_a",
-                "order_id": order_id,
-                "action": "approve",
-                "approver_role": "finance",
-                "approver_id": "usr_finance_1",
-            },
+            {"order_id": order_id, "action": "approve"},
+            context=finance_ctx,
         )
         self.assertTrue(approved["success"])
         self.assertEqual(approved["status"], "approved")
         self.assertEqual(approved["approved_by_role"], "finance")
+        self.assertEqual(approved["approved_by_uid"], "usr_finance_1")
 
     def test_04_phase_two_alias_flag_disables_legacy_roles(self):
         os.environ["RBAC_ALLOW_LEGACY_ALIASES"] = "false"
