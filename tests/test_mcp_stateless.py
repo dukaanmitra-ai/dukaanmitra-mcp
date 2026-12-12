@@ -166,8 +166,8 @@ class TestStatelessMcpDispatch(unittest.TestCase):
             mcp_server.DB_PATH = nonexistent_db
 
             valid_args = {
-                "supplier_gstin": "27AABCU9603R1ZM",
-                "recipient_gstin": "29AABCU9603R1ZK",
+                "supplier_gstin": "27AABCU9603R1ZN",
+                "recipient_gstin": "29AABCU9603R1ZJ",
                 "taxable_value": 1000.0,
                 "gst_rate": 18.0,
             }
@@ -200,7 +200,7 @@ class TestStatelessMcpDispatch(unittest.TestCase):
                 with self.assertRaises(KeyError):
                     execute_mcp_tool(
                         "validate_gst_invoice",
-                        {"supplier_gstin": "27AABCU9603R1ZM"},
+                        {"supplier_gstin": "27AABCU9603R1ZN"},
                         context=ctx,
                     )
 
@@ -214,7 +214,7 @@ class TestStatelessMcpDispatch(unittest.TestCase):
             args = {
                 "purchase_register": [
                     {
-                        "supplier_gstin": "27AABCU9603R1ZM",
+                        "supplier_gstin": "27AABCU9603R1ZN",
                         "invoice_number": "INV-100",
                         "taxable_value": 500.0,
                         "tax_amount": 90.0,
@@ -222,7 +222,7 @@ class TestStatelessMcpDispatch(unittest.TestCase):
                 ],
                 "gstr2b_records": [
                     {
-                        "supplier_gstin": "27AABCU9603R1ZM",
+                        "supplier_gstin": "27AABCU9603R1ZN",
                         "invoice_number": "INV-100",
                         "taxable_value": 500.0,
                         "tax_amount": 90.0,
