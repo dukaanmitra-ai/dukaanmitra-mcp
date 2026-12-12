@@ -61,13 +61,30 @@ class FakePgConn:
 
 
 class TestStandaloneMcpPostgres(unittest.TestCase):
+    def setUp(self):
+        mcp_server._RATE_BUCKETS.clear()
+
     def tearDown(self):
         db_adapter.set_pg_connector(None)
+        mcp_server._RATE_BUCKETS.clear()
 
     def test_fail_fast_in_production_without_database_url(self):
         with patch.dict(os.environ, {"NODE_ENV": "production", "DATABASE_URL": ""}, clear=False):
             with self.assertRaises(RuntimeError):
                 mcp_server.get_db()
+
+    def test_init_db_uses_postgres_without_sqlite_ddl_in_production(self):
+        log = []
+        db_adapter.set_pg_connector(lambda _url: FakePgConn(log, []))
+
+        with patch.dict(
+            os.environ,
+            {"NODE_ENV": "production", "DATABASE_URL": "postgresql://u:p@10.0.0.2:5432/dukaanmitra"},
+            clear=False,
+        ):
+            mcp_server.init_db()
+
+        self.assertEqual(log, [])
 
     def test_execute_mcp_tool_uses_postgres_in_production(self):
         log = []
@@ -79,6 +96,7 @@ class TestStandaloneMcpPostgres(unittest.TestCase):
             ),
         ]
         db_adapter.set_pg_connector(lambda _url: FakePgConn(log, responses))
+        ctx = mcp_server.VerifiedMcpContext(uid="u_pg_1", role="owner", tenant_id="shop_pg_1")
 
         with patch.dict(
             os.environ,
@@ -87,7 +105,8 @@ class TestStandaloneMcpPostgres(unittest.TestCase):
         ):
             res = mcp_server.execute_mcp_tool(
                 "get_inventory_summary",
-                {"tenant_id": "shop_pg_1", "low_stock_only": True},
+                {"low_stock_only": True},
+                context=ctx,
             )
 
         self.assertEqual(res["tenant_id"], "shop_pg_1")

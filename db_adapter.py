@@ -137,6 +137,10 @@ class PostgresCursorWrapper:
             self._cursor.execute(pg_sql)
         return self
 
+    @property
+    def rowcount(self) -> int:
+        return getattr(self._cursor, "rowcount", -1)
+
     def fetchone(self) -> Any:
         return self._wrap_row(self._cursor.fetchone())
 
@@ -210,6 +214,10 @@ def get_db(sqlite_path: Optional[str] = None) -> Any:
         return _connect_postgres(get_database_url())
 
     path = sqlite_path or os.getenv("DUKAANMITRA_DB", DEFAULT_SQLITE_PATH)
+    if path != ":memory:":
+        parent_dir = os.path.dirname(os.path.abspath(path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")

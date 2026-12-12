@@ -1,3 +1,12 @@
+> [!CAUTION]
+> **DEPRECATED & ARCHIVED REPOSITORY**
+>
+> This standalone repository (`dukaanmitra-ai/dukaanmitra-mcp`) has been consolidated into the sole canonical monorepo: **[`dukaanmitra-ai/Dukaanmitra-MitraOS`](https://github.com/dukaanmitra-ai/Dukaanmitra-MitraOS)** under **[`apps/ai-services/mcp_server.py`](https://github.com/dukaanmitra-ai/Dukaanmitra-MitraOS/blob/main/apps/ai-services/mcp_server.py)**.
+>
+> **Security Warning:** Do not deploy from this repository. The hardened MCP server in `Dukaanmitra-MitraOS` enforces HMAC-SHA256 signed server identity context (`verify_signed_mcp_context`), tool permission registries, human-approval gates, and prompt-injection defenses that are not present in this legacy standalone repository.
+>
+> Please submit all issues, pull requests, and integrations to [`dukaanmitra-ai/Dukaanmitra-MitraOS`](https://github.com/dukaanmitra-ai/Dukaanmitra-MitraOS). This repository is retained in read-only archived state with all deployment webhooks disabled.
+
 # DukaanMitra MCP Connector
 
 > **Official Model Context Protocol (MCP) Gateway for DukaanMitra — Connect Kirana Stores, Billing, Udhaar & Inventory directly to Google Gemini, Claude & Autonomous AI Agents.**
