@@ -197,14 +197,14 @@ class TestHardenedMcpGateway(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_04_tools_list_strips_tenant_and_role_and_filters_by_role(self):
-        # Owner gets all 10 tools
+        # Owner gets all 13 tools (10 core + 3 operational loop tools)
         res_owner = self.client.get(
             "/api/v1/mcp/tools/list",
             headers=make_signed_headers(role="owner"),
         )
         self.assertEqual(res_owner.status_code, 200)
         owner_tools = res_owner.json()["tools"]
-        self.assertEqual(len(owner_tools), 10)
+        self.assertEqual(len(owner_tools), 13)
 
         for tool in owner_tools:
             props = tool["inputSchema"].get("properties", {})
@@ -242,7 +242,7 @@ class TestHardenedMcpGateway(unittest.TestCase):
     def test_05_forbidden_override_keys_rejected_on_all_ten_tools(self):
         headers = make_signed_headers(role="super_admin", human_approved=True)
         all_tools = list(mcp_server.TOOL_POLICIES.keys())
-        self.assertEqual(len(all_tools), 10)
+        self.assertEqual(len(all_tools), 13)
 
         for tool_name in all_tools:
             for forbidden_key, val in (("tenant_id", "biz_beta"), ("approver_role", "owner")):
