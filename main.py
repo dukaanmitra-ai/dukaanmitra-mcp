@@ -1,8 +1,21 @@
+from contextlib import asynccontextmanager
 import uvicorn
-from mcp_server import mcp_router
 from fastapi import FastAPI
+from mcp_server import init_db, mcp_router
 
-app = FastAPI(title='DukaanMitra MCP Gateway', version='2.0.0', description='Model Context Protocol (MCP) server for Indian SMBs & Kirana stores.')
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(
+    title='DukaanMitra MCP Gateway',
+    version='2.0.0',
+    description='Model Context Protocol (MCP) server for Indian SMBs & Kirana stores.',
+    lifespan=lifespan,
+)
 app.include_router(mcp_router)
 
 if __name__ == '__main__':
