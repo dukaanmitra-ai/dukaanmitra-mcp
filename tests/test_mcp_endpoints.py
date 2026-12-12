@@ -1,8 +1,8 @@
 """
-Unit and integration tests for hardened DukaanMitra MCP Gateway.
-Covers HMAC-SHA256 verification, fail-closed 503, five-tier RBAC, forbidden override keys,
-maker-checker separation, human-approval gating, sliding-window rate limits,
-prompt-injection blocking, SQLite idempotency keys, actor_id audit logging,
+Unit, integration, and canonical RBAC contract tests for hardened DukaanMitra MCP Gateway.
+Covers HMAC-SHA256 verification, fail-closed 503, canonical 5-tier RBAC & legacy aliases,
+forbidden override keys, maker-checker separation, human-approval gating, sliding-window
+rate limits, prompt-injection blocking, SQLite idempotency keys, actor_id audit logging,
 tenant isolation, and backward-compatible SQLite schema migrations.
 """
 
@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 import compliance_rules
 import mcp_server
 from main import app
+from rbac_generated import CANONICAL_ROLES, LEGACY_ROLE_ALIASES, normalize_role
 
 
 TEST_SECRET = "test-super-secret-mcp-gateway-key-2026"
@@ -241,7 +242,7 @@ class TestHardenedMcpGateway(unittest.TestCase):
 
     def test_05_forbidden_override_keys_rejected_on_all_ten_tools(self):
         headers = make_signed_headers(role="super_admin", human_approved=True)
-        all_tools = list(mcp_server.TOOL_POLICIES.keys())
+        all_tools = [t["name"] for t in mcp_server.MCP_TOOL_DEFINITIONS]
         self.assertEqual(len(all_tools), 10)
 
         for tool_name in all_tools:
@@ -840,6 +841,181 @@ class TestHardenedMcpGateway(unittest.TestCase):
             self.assertEqual(res_500.status_code, 500)
             self.assertTrue(res_500.json()["detail"]["isError"])
             self.assertEqual(res_500.json()["detail"]["error"], "RuntimeError")
+
+    # ------------------------------------------------------------------
+    # 7. Canonical 5-Tier RBAC Schema & Legacy Alias Contract
+    # ------------------------------------------------------------------
+
+    def test_19_all_five_canonical_roles_accepted_and_unknown_rejected(self):
+        self.assertEqual(
+            CANONICAL_ROLES,
+            frozenset({"super_admin", "sales_rep", "delivery_lead", "finance", "client"}),
+        )
+        for role in sorted(CANONICAL_ROLES):
+            res = self.client.get(
+                "/api/v1/mcp/tools/list",
+                headers=make_signed_headers(uid=f"u_{role}", role=role, tenant_id="biz_alpha"),
+            )
+            self.assertEqual(res.status_code, 200, f"Canonical role '{role}' should be accepted")
+            tool_names = [t["name"] for t in res.json()["tools"]]
+            self.assertIn("get_inventory_summary", tool_names)
+
+        # Fail-closed on unknown role
+        unknown_res = self.client.get(
+            "/api/v1/mcp/tools/list",
+            headers=make_signed_headers(uid="u_hacker", role="hacker_admin", tenant_id="biz_alpha"),
+        )
+        self.assertEqual(unknown_res.status_code, 403)
+
+    def test_20_finance_reconciles_gstr2b_and_approves_po_but_blocked_from_shop_mutations(self):
+        # Create a draft PO by a delivery_lead maker
+        draft_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "create_purchase_order_draft",
+                "arguments": {
+                    "supplier_name": "Sharma Distributors",
+                    "items": [{"product_id": "prod_1", "quantity": 5, "unit_cost": 100}],
+                },
+            },
+            headers=make_signed_headers(uid="u_dl_maker", role="delivery_lead", tenant_id="biz_alpha"),
+        )
+        self.assertEqual(draft_res.status_code, 200)
+        po_id = json.loads(draft_res.json()["content"][0]["text"])["order_id"]
+
+        # Finance can call reconcile_gstr2b
+        gstr_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "reconcile_gstr2b",
+                "arguments": {"purchase_register": [], "gstr2b_records": []},
+            },
+            headers=make_signed_headers(uid="u_finance", role="finance", tenant_id="biz_alpha"),
+        )
+        self.assertEqual(gstr_res.status_code, 200)
+
+        # Finance can approve purchase order when human_approved=True
+        po_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "approve_purchase_order",
+                "arguments": {"order_id": po_id, "action": "approve"},
+            },
+            headers=make_signed_headers(
+                uid="u_finance", role="finance", tenant_id="biz_alpha", human_approved=True
+            ),
+        )
+        self.assertEqual(po_res.status_code, 200)
+        parsed = json.loads(po_res.json()["content"][0]["text"])
+        self.assertTrue(parsed["success"])
+        self.assertEqual(parsed["approved_by_role"], "finance")
+
+        # Finance is rejected from unauthorized shop mutation (create_purchase_order_draft)
+        draft_denied = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "create_purchase_order_draft",
+                "arguments": {
+                    "supplier_name": "Test Supplier",
+                    "items": [{"product_id": "prod_1", "quantity": 5, "unit_cost": 100}],
+                },
+            },
+            headers=make_signed_headers(uid="u_finance", role="finance", tenant_id="biz_alpha"),
+        )
+        self.assertEqual(draft_denied.status_code, 403)
+
+    def test_21_super_admin_approves_po_and_rejects_forged_client_inputs(self):
+        # Create a draft PO by a client maker
+        draft_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "create_purchase_order_draft",
+                "arguments": {
+                    "supplier_name": "Metro Distributors",
+                    "items": [{"product_id": "prod_1", "quantity": 4, "unit_cost": 250}],
+                },
+            },
+            headers=make_signed_headers(uid="u_client_maker", role="client", tenant_id="biz_alpha"),
+        )
+        self.assertEqual(draft_res.status_code, 200)
+        po_id = json.loads(draft_res.json()["content"][0]["text"])["order_id"]
+
+        # Super admin can approve purchase order
+        res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "approve_purchase_order",
+                "arguments": {"order_id": po_id, "action": "approve"},
+            },
+            headers=make_signed_headers(
+                uid="u_super_admin", role="super_admin", tenant_id="biz_alpha", human_approved=True
+            ),
+        )
+        self.assertEqual(res.status_code, 200)
+        parsed = json.loads(res.json()["content"][0]["text"])
+        self.assertTrue(parsed["success"])
+        self.assertEqual(parsed["approved_by_role"], "super_admin")
+
+        # Client-supplied approver_role and tenant_id are rejected
+        forged_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "approve_purchase_order",
+                "arguments": {
+                    "order_id": po_id,
+                    "action": "approve",
+                    "approver_role": "super_admin",
+                    "tenant_id": "biz_beta",
+                },
+            },
+            headers=make_signed_headers(
+                uid="u_client_checker", role="client", tenant_id="biz_alpha", human_approved=True
+            ),
+        )
+        self.assertEqual(forged_res.status_code, 403)
+
+    def test_22_least_privilege_for_sales_rep_delivery_lead_and_legacy_aliases(self):
+        # sales_rep cannot approve PO, reconcile GSTR-2B, or draft PO
+        for tool in ("approve_purchase_order", "reconcile_gstr2b", "create_purchase_order_draft"):
+            res = self.client.post(
+                "/api/v1/mcp/tools/call",
+                json={"tool_name": tool, "arguments": {}},
+                headers=make_signed_headers(
+                    uid="u_sales", role="sales_rep", tenant_id="biz_alpha", human_approved=True
+                ),
+            )
+            self.assertEqual(res.status_code, 403, f"sales_rep must be denied {tool}")
+
+        # delivery_lead can draft PO, cannot approve PO
+        draft_ok = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "create_purchase_order_draft",
+                "arguments": {
+                    "supplier_name": "Mandi Wholesale",
+                    "items": [{"product_id": "prod_1", "quantity": 10, "unit_cost": 200}],
+                },
+            },
+            headers=make_signed_headers(uid="u_dl", role="delivery_lead", tenant_id="biz_alpha"),
+        )
+        self.assertEqual(draft_ok.status_code, 200)
+        po_id = json.loads(draft_ok.json()["content"][0]["text"])["order_id"]
+
+        approve_denied = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "approve_purchase_order",
+                "arguments": {"order_id": po_id, "action": "approve"},
+            },
+            headers=make_signed_headers(
+                uid="u_dl_other", role="delivery_lead", tenant_id="biz_alpha", human_approved=True
+            ),
+        )
+        self.assertEqual(approve_denied.status_code, 403)
+
+        # Legacy aliases normalize deterministically
+        for alias, expected in LEGACY_ROLE_ALIASES.items():
+            self.assertEqual(normalize_role(alias), expected)
 
 
 if __name__ == "__main__":

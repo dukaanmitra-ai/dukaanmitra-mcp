@@ -1,8 +1,8 @@
 """
-DukaanMitra MCP Tool Gateway & Agent Interface (Hardened)
+DukaanMitra MCP Tool Gateway & Agent Interface (Hardened Canonical RBAC)
 Implements Model Context Protocol (MCP) typed tools with:
 - Verified HMAC-SHA256 signed server identity context (never trusts client-supplied tenant_id or approver_role)
-- Explicit tool permission registry across five-tier roles
+- Generated canonical 5-tier RBAC tool permission registry (synced from rbac-policy.json)
 - Human-approval enforcement for sensitive write tools
 - Maker-checker separation for purchase order approvals
 - Sliding-window rate limiting, prompt-injection defense, SQLite idempotency keys, and actor_id audit logging
@@ -29,6 +29,12 @@ from compliance_rules import (
     match_gstr2b,
     validate_gstin,
 )
+from rbac_generated import (
+    CANONICAL_ROLES,
+    TOOL_POLICIES,
+    VALID_ROLES,
+    normalize_role,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
@@ -54,8 +60,6 @@ PROMPT_INJECTION_PATTERNS = [
     re.compile(r"\b(approver_role|actor_role|tenant_id)\s*[:=]\s*['\"]?(super_admin|owner|manager|admin)", re.I),
 ]
 
-VALID_ROLES = frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"})
-
 IDEMPOTENT_WRITE_TOOLS = frozenset({
     "create_purchase_order_draft",
     "approve_purchase_order",
@@ -75,6 +79,7 @@ def get_db() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
 
 def ensure_mcp_schema(conn: sqlite3.Connection) -> None:
     """
@@ -200,74 +205,7 @@ class VerifiedMcpContext:
     role: str
     tenant_id: str
     human_approved: bool = False
-
-
-# ==============================================================================
-# Explicit Tool Permission Registry (Five-Tier RBAC)
-# ==============================================================================
-
-TOOL_POLICIES: Dict[str, Dict[str, Any]] = {
-    "get_inventory_summary": {
-        "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"}),
-        "requires_human_approval": False,
-        "max_per_minute": 30,
-    },
-    "detect_stockout_risk": {
-        "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"}),
-        "requires_human_approval": False,
-        "max_per_minute": 20,
-    },
-    "create_purchase_order_draft": {
-        "access": "write",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "super_admin"}),
-        "requires_human_approval": False,
-        "max_per_minute": 10,
-    },
-    "approve_purchase_order": {
-        "access": "write",
-        "allowed_roles": frozenset({"owner", "manager", "super_admin"}),
-        "requires_human_approval": True,
-        "max_per_minute": 10,
-    },
-    "validate_gst_invoice": {
-        "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"}),
-        "requires_human_approval": False,
-        "max_per_minute": 30,
-    },
-    "reconcile_gstr2b": {
-        "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "super_admin"}),
-        "requires_human_approval": False,
-        "max_per_minute": 15,
-    },
-    "get_compliance_deadlines": {
-        "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"}),
-        "requires_human_approval": False,
-        "max_per_minute": 30,
-    },
-    "get_magic_insights": {
-        "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "super_admin"}),
-        "requires_human_approval": False,
-        "max_per_minute": 15,
-    },
-    "record_voice_transaction": {
-        "access": "write",
-        "allowed_roles": frozenset({"owner", "manager", "staff", "super_admin"}),
-        "requires_human_approval": True,
-        "max_per_minute": 20,
-    },
-    "get_supplier_mandi_arbitrage": {
-        "access": "read",
-        "allowed_roles": frozenset({"owner", "manager", "super_admin"}),
-        "requires_human_approval": False,
-        "max_per_minute": 15,
-    },
-}
+    canonical_role: str = ""
 
 
 def verify_signed_mcp_context(
@@ -299,12 +237,13 @@ def verify_signed_mcp_context(
         raise SecurityPolicyException("Malformed MCP identity context.", status_code=401)
 
     uid = str(payload.get("uid") or "").strip()
-    role = str(payload.get("role") or "").strip()
+    role = str(payload.get("role") or "").strip().lower()
     tenant_id = str(payload.get("tenant_id") or payload.get("shopId") or "").strip()
     exp = payload.get("exp")
     human_approved = bool(payload.get("human_approved", False))
+    canonical_role = normalize_role(role)
 
-    if not uid or role not in VALID_ROLES or not tenant_id:
+    if not uid or role not in VALID_ROLES or not canonical_role or not tenant_id:
         raise SecurityPolicyException("Incomplete or unauthorized MCP identity claims.", status_code=403)
     if not isinstance(exp, (int, float)) or exp <= time.time():
         raise SecurityPolicyException("MCP identity context expired.", status_code=401)
@@ -314,6 +253,7 @@ def verify_signed_mcp_context(
         role=role,
         tenant_id=tenant_id,
         human_approved=human_approved,
+        canonical_role=canonical_role,
     )
 
 
@@ -477,7 +417,7 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "low_stock_only": {"type": "boolean", "default": False}
+                "low_stock_only": {"type": "boolean", "default": False},
             },
         },
     },
@@ -515,7 +455,7 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "approve_purchase_order",
-        "description": "Maker-checker approval: Authorizes or rejects a draft purchase order. Requires verified owner/manager identity and human approval.",
+        "description": "Maker-checker approval: Authorizes or rejects a draft purchase order. Requires verified approver role and human approval.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -527,7 +467,7 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "validate_gst_invoice",
-        "description": "Validates GST invoice data, GSTIN format, tax calculation (CGST/SGST vs IGST), and mandatory tax rules.",
+        "description": "Validates GST invoice data, GSTIN format, and tax calculation (CGST/SGST vs IGST).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -557,7 +497,7 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "financial_year": {"type": "string", "default": "2026-27"}
+                "financial_year": {"type": "string", "default": "2026-27"},
             },
         },
     },
@@ -575,7 +515,7 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "voice_text": {"type": "string", "description": "Hindi or Hinglish natural speech command"}
+                "voice_text": {"type": "string", "description": "Hindi or Hinglish natural speech command"},
             },
             "required": ["voice_text"],
         },
@@ -633,7 +573,7 @@ def execute_mcp_tool(
             "status": "approval_required",
             "tool": tool_name,
             "tenant_id": context.tenant_id,
-            "message": "Explicit human owner/manager approval is required before executing this sensitive operation.",
+            "message": "Explicit human approver signoff is required before executing this sensitive operation.",
         }
 
     if tool_name == "validate_gst_invoice":
@@ -763,7 +703,7 @@ def execute_mcp_tool(
                 "total_amount": round(total_amount, 2),
                 "items_count": len(items),
                 "created_by": context.uid,
-                "message": "Draft purchase order created. Requires authorized owner/manager approval before execution.",
+                "message": "Draft purchase order created. Requires authorized approver signoff before execution.",
             }
             if clean_idem_key:
                 _save_idempotent_response(conn, clean_idem_key, tenant_id, tool_name, context.uid, result)
@@ -809,7 +749,11 @@ def execute_mcp_tool(
                 f"PO_{new_status.upper()}",
                 "purchase_order",
                 order_id,
-                {"verified_role": context.role, "action": action},
+                {
+                    "verified_role": context.role,
+                    "canonical_role": context.canonical_role,
+                    "action": action,
+                },
             )
             result = {
                 "success": True,
@@ -902,10 +846,11 @@ def execute_mcp_tool(
 
 
 # ==============================================================================
-# Model Context Protocol (MCP) Router & AI Plugin Gateway
+# Model Context Protocol (MCP) Router (Authenticated Gateway Only)
 # ==============================================================================
 
 mcp_router = APIRouter(tags=["Model Context Protocol (MCP) & External AI Integration"])
+
 
 class McpToolCallRequest(BaseModel):
     tool_name: str
