@@ -3,7 +3,7 @@ DukaanMitra MCP Tool Gateway & Agent Interface
 Implements standard Model Context Protocol (MCP) typed tools with Zero Trust tenant scoping,
 policy checks, and maker-checker approval controls.
 """
-import json, sqlite3, os
+import json, sqlite3, os, threading
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone, timedelta
 from compliance_rules import validate_gstin, calculate_gst_breakdown, match_gstr2b, get_compliance_calendar
@@ -11,10 +11,37 @@ from compliance_rules import validate_gstin, calculate_gst_breakdown, match_gstr
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
 
+_LOW_STOCK_INDEX_LOCK = threading.Lock()
+_LOW_STOCK_INDEX_ENSURED_PATHS: set[str] = set()
+
+
+def _ensure_low_stock_index(conn: sqlite3.Connection, db_path: str) -> None:
+    """Create idx_products_low_stock once per process/database when products exists."""
+    cache_key = None if (db_path == ":memory:" or db_path.startswith("file:")) else os.path.abspath(db_path)
+    if cache_key is not None and cache_key in _LOW_STOCK_INDEX_ENSURED_PATHS:
+        return
+    with _LOW_STOCK_INDEX_LOCK:
+        if cache_key is not None and cache_key in _LOW_STOCK_INDEX_ENSURED_PATHS:
+            return
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='products'"
+        ).fetchone()
+        if not table_exists:
+            return
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_products_low_stock "
+            "ON products(business_id) WHERE quantity <= reorder_level"
+        )
+        conn.commit()
+        if cache_key is not None:
+            _LOW_STOCK_INDEX_ENSURED_PATHS.add(cache_key)
+
+
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    _ensure_low_stock_index(conn, DB_PATH)
     return conn
 
 class SecurityPolicyException(Exception):
