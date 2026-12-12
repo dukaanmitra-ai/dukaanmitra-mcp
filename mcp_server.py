@@ -7,6 +7,12 @@ import json, sqlite3, os
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone, timedelta
 from compliance_rules import validate_gstin, calculate_gst_breakdown, match_gstr2b, get_compliance_calendar
+from rbac_contract import (
+    APPROVER_ROLES,
+    BLOCKED_ACTOR_ROLES,
+    CANONICAL_ROLE_SET,
+    resolve_role,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
@@ -24,8 +30,12 @@ def verify_tenant_access(conn: sqlite3.Connection, tenant_id: str, actor_role: O
     row = conn.execute("SELECT id FROM businesses WHERE id=?", (tenant_id,)).fetchone()
     if not row:
         raise SecurityPolicyException(f"Tenant isolation error: Business '{tenant_id}' does not exist or access denied.")
-    if actor_role and actor_role not in ["owner", "manager", "staff"]:
-        raise SecurityPolicyException(f"Authorization error: Role '{actor_role}' does not have sufficient permissions.")
+    if actor_role is not None:
+        resolved = resolve_role(actor_role)
+        if not resolved or resolved not in CANONICAL_ROLE_SET:
+            raise SecurityPolicyException(f"Authorization error: Role '{actor_role}' does not have sufficient permissions.")
+        return resolved
+    return None
 
 # ==============================================================================
 # MCP Tool Registry & Declarations
@@ -82,14 +92,15 @@ MCP_TOOL_DEFINITIONS = [
     },
     {
         "name": "approve_purchase_order",
-        "description": "Maker-checker approval: Authorizes or rejects a draft purchase order. Restricted to owner or manager.",
+        "description": "Maker-checker approval: Authorizes or rejects a draft purchase order. Restricted to canonical approver roles (super_admin, finance, client) and blocks self-approval.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "tenant_id": {"type": "string"},
                 "order_id": {"type": "string"},
                 "action": {"type": "string", "enum": ["approve", "reject"]},
-                "approver_role": {"type": "string", "description": "Role of approving user"}
+                "approver_role": {"type": "string", "description": "Role of approving user"},
+                "approver_id": {"type": "string", "description": "User ID of approving user for maker-checker verification"}
             },
             "required": ["tenant_id", "order_id", "action", "approver_role"]
         }
@@ -141,8 +152,9 @@ MCP_TOOL_DEFINITIONS = [
 def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     with get_db() as conn:
         tenant_id = arguments.get("tenant_id")
+        actor_role = arguments.get("actor_role")
         if tenant_id:
-            verify_tenant_access(conn, tenant_id)
+            verify_tenant_access(conn, tenant_id, actor_role=actor_role)
 
         if tool_name == "get_inventory_summary":
             low_only = arguments.get("low_stock_only", False)
@@ -188,6 +200,7 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
         elif tool_name == "create_purchase_order_draft":
             supplier = arguments["supplier_name"]
             items = arguments["items"]
+            requester_id = arguments.get("actor_id") or arguments.get("requester_id")
             total_amount = sum(float(i["quantity"]) * float(i["unit_cost"]) for i in items)
             po_id = "po_" + str(int(datetime.now(timezone.utc).timestamp()))
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -200,7 +213,7 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
             # Log audit
             conn.execute(
                 "INSERT INTO audit_log (id, business_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ("aud_" + po_id, tenant_id, "PO_DRAFT_CREATED", "purchase_order", po_id, json.dumps({"total": total_amount, "supplier": supplier}), now_iso)
+                ("aud_" + po_id, tenant_id, "PO_DRAFT_CREATED", "purchase_order", po_id, json.dumps({"total": total_amount, "supplier": supplier, "requester_id": requester_id}), now_iso)
             )
             conn.commit()
             return {
@@ -210,37 +223,60 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
                 "supplier_name": supplier,
                 "total_amount": round(total_amount, 2),
                 "items_count": len(items),
-                "message": "Draft purchase order created. Requires authorized owner/manager approval before execution."
+                "message": "Draft purchase order created. Requires authorized finance/super_admin/client maker-checker approval before execution."
             }
 
         elif tool_name == "approve_purchase_order":
             order_id = arguments["order_id"]
             action = arguments["action"]
-            role = arguments.get("approver_role", "")
+            raw_role = arguments.get("approver_role", "")
+            approver_id = arguments.get("approver_id") or arguments.get("actor_id")
 
-            if role not in ["owner", "manager"]:
-                return {
-                    "success": False,
-                    "error": f"Security Policy Violation: Approvals require 'owner' or 'manager' role. Actor has '{role}'."
-                }
+            if (raw_role or "").strip().lower() in BLOCKED_ACTOR_ROLES:
+                raise SecurityPolicyException(
+                    f"Security Policy Violation: System or AI role '{raw_role}' cannot approve purchase orders."
+                )
+
+            resolved_role = resolve_role(raw_role)
+            if not resolved_role or resolved_role not in APPROVER_ROLES:
+                raise SecurityPolicyException(
+                    f"Security Policy Violation: Approvals require one of {sorted(APPROVER_ROLES)}. Actor has '{raw_role}'."
+                )
 
             row = conn.execute("SELECT * FROM purchase_orders WHERE id=? AND business_id=?", (order_id, tenant_id)).fetchone()
             if not row:
                 return {"success": False, "error": f"Purchase order '{order_id}' not found."}
+
+            # Maker-checker: block self-approval for all roles
+            requester_id = arguments.get("requester_id")
+            if not requester_id:
+                draft_audit = conn.execute(
+                    "SELECT details_json FROM audit_log WHERE entity_type='purchase_order' AND entity_id=? AND action='PO_DRAFT_CREATED' ORDER BY created_at DESC LIMIT 1",
+                    (order_id,),
+                ).fetchone()
+                if draft_audit:
+                    try:
+                        requester_id = json.loads(draft_audit["details_json"] or "{}").get("requester_id")
+                    except Exception:
+                        requester_id = None
+            if approver_id and requester_id and str(approver_id).strip() == str(requester_id).strip():
+                raise SecurityPolicyException(
+                    "Maker-checker violation: Requester cannot self-approve their own purchase order."
+                )
 
             new_status = "approved" if action == "approve" else "rejected"
             conn.execute("UPDATE purchase_orders SET status=? WHERE id=?", (new_status, order_id))
             now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 "INSERT INTO audit_log (id, business_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ("aud_" + str(int(datetime.now(timezone.utc).timestamp())), tenant_id, f"PO_{new_status.upper()}", "purchase_order", order_id, json.dumps({"role": role}), now_iso)
+                ("aud_" + str(int(datetime.now(timezone.utc).timestamp())), tenant_id, f"PO_{new_status.upper()}", "purchase_order", order_id, json.dumps({"role": resolved_role, "approver_id": approver_id}), now_iso)
             )
             conn.commit()
             return {
                 "success": True,
                 "order_id": order_id,
                 "status": new_status,
-                "approved_by_role": role
+                "approved_by_role": resolved_role
             }
 
         elif tool_name == "validate_gst_invoice":
