@@ -12,13 +12,48 @@ from typing import Dict, List, Any, Optional
 
 GSTIN_REGEX = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$")
 PAN_REGEX = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]{1}$")
+FINANCIAL_YEAR_REGEX = re.compile(r"^(\d{4})-(\d{2})$")
 
-# Indian State Codes under GST
+# All 38 official Indian State and Union Territory Codes under GST (01-38)
 STATE_CODES = {
-    "01": "Jammu & Kashmir", "02": "Himachal Pradesh", "03": "Punjab", "04": "Chandigarh",
-    "05": "Uttarakhand", "06": "Haryana", "07": "Delhi", "08": "Rajasthan",
-    "09": "Uttar Pradesh", "10": "Bihar", "19": "West Bengal", "24": "Gujarat",
-    "27": "Maharashtra", "29": "Karnataka", "33": "Tamil Nadu", "36": "Telangana"
+    "01": "Jammu & Kashmir",
+    "02": "Himachal Pradesh",
+    "03": "Punjab",
+    "04": "Chandigarh",
+    "05": "Uttarakhand",
+    "06": "Haryana",
+    "07": "Delhi",
+    "08": "Rajasthan",
+    "09": "Uttar Pradesh",
+    "10": "Bihar",
+    "11": "Sikkim",
+    "12": "Arunachal Pradesh",
+    "13": "Nagaland",
+    "14": "Manipur",
+    "15": "Mizoram",
+    "16": "Tripura",
+    "17": "Meghalaya",
+    "18": "Assam",
+    "19": "West Bengal",
+    "20": "Jharkhand",
+    "21": "Odisha",
+    "22": "Chhattisgarh",
+    "23": "Madhya Pradesh",
+    "24": "Gujarat",
+    "25": "Daman and Diu",
+    "26": "Dadra and Nagar Haveli and Daman and Diu",
+    "27": "Maharashtra",
+    "28": "Andhra Pradesh (Old)",
+    "29": "Karnataka",
+    "30": "Goa",
+    "31": "Lakshadweep",
+    "32": "Kerala",
+    "33": "Tamil Nadu",
+    "34": "Puducherry",
+    "35": "Andaman and Nicobar Islands",
+    "36": "Telangana",
+    "37": "Andhra Pradesh",
+    "38": "Ladakh",
 }
 
 # Standard GST Tax Slabs (Goods & Services)
@@ -187,49 +222,118 @@ def match_gstr2b(
         "missing_in_books": missing_in_books
     }
 
+def _parse_financial_year(financial_year: str) -> tuple[int, int, str]:
+    if not isinstance(financial_year, str):
+        raise ValueError("Invalid financial_year: must be a string in 'YYYY-YY' format (e.g. '2026-27').")
+    fy = financial_year.strip()
+    match = FINANCIAL_YEAR_REGEX.match(fy)
+    if not match:
+        raise ValueError(f"Invalid financial_year '{financial_year}': expected 'YYYY-YY' format (e.g. '2026-27').")
+    start_year = int(match.group(1))
+    end_yy = int(match.group(2))
+    expected_end_yy = (start_year + 1) % 100
+    if end_yy != expected_end_yy:
+        raise ValueError(
+            f"Invalid financial_year '{financial_year}': end year '{match.group(2)}' must follow start year '{start_year}' (expected '{start_year}-{expected_end_yy:02d}')."
+        )
+    return start_year, start_year + 1, fy
+
+
+def _monthly_due_dates(start_year: int, end_year: int, due_day: int, march_due_day: Optional[int] = None) -> List[str]:
+    """Generates the 12 monthly filing due dates (May of start_year through April of end_year)."""
+    dates = [f"{start_year}-{month:02d}-{due_day:02d}" for month in range(5, 13)]
+    for month in range(1, 4):
+        dates.append(f"{end_year}-{month:02d}-{due_day:02d}")
+    april_day = march_due_day if march_due_day is not None else due_day
+    dates.append(f"{end_year}-04-{april_day:02d}")
+    return dates
+
+
 def get_compliance_calendar(financial_year: str = "2026-27") -> List[Dict[str, Any]]:
     """
-    Returns verified statutory compliance obligations and deadlines.
-    Includes rules under GST Act and the Income-tax Act 2025 transition.
+    Returns verified statutory compliance obligations and year-specific deadlines.
+    Includes rules under GST Act and the Income-tax Act (1961 / 2025 transition).
     """
+    start_year, end_year, fy = _parse_financial_year(financial_year)
+    assessment_year = f"{end_year}-{(end_year + 1) % 100:02d}"
+    period_start = f"{start_year}-04-01"
+    period_end = f"{end_year}-03-31"
+    direct_tax_act = (
+        "Income-tax Act, 2025" if start_year >= 2026 else "Income-tax Act, 1961"
+    )
+
     return [
         {
             "category": "GST",
             "obligation": "GSTR-1 (Monthly)",
+            "financial_year": fy,
+            "assessment_year": assessment_year,
+            "period_start": period_start,
+            "period_end": period_end,
             "description": "Outward supplies statement for taxpayers with turnover > Rs 5 Crore or non-QRMP",
             "due_day_of_month": 11,
+            "due_dates": _monthly_due_dates(start_year, end_year, 11),
             "statutory_reference": "Section 37 of CGST Act, 2017",
             "official_portal": "https://www.gst.gov.in"
         },
         {
             "category": "GST",
             "obligation": "GSTR-2B Auto-Drafted ITC Statement",
+            "financial_year": fy,
+            "assessment_year": assessment_year,
+            "period_start": period_start,
+            "period_end": period_end,
             "description": "Auto-generated static ITC statement available on 14th of following month",
             "due_day_of_month": 14,
+            "due_dates": _monthly_due_dates(start_year, end_year, 14),
             "statutory_reference": "Rule 60(7) of CGST Rules, 2017",
             "official_portal": "https://www.gst.gov.in"
         },
         {
             "category": "GST",
             "obligation": "GSTR-3B (Monthly Summary & Tax Payment)",
+            "financial_year": fy,
+            "assessment_year": assessment_year,
+            "period_start": period_start,
+            "period_end": period_end,
             "description": "Summary return and tax settlement for monthly filers",
             "due_day_of_month": 20,
+            "due_dates": _monthly_due_dates(start_year, end_year, 20),
             "statutory_reference": "Section 39 of CGST Act, 2017",
             "official_portal": "https://www.gst.gov.in"
         },
         {
             "category": "Direct Tax",
             "obligation": "TDS / TCS Monthly Deposit",
-            "description": "Deposit of tax deducted/collected at source for previous month",
+            "financial_year": fy,
+            "assessment_year": assessment_year,
+            "period_start": period_start,
+            "period_end": period_end,
+            "description": "Deposit of tax deducted/collected at source for previous month (April-Feb by 7th, March by April 30)",
             "due_day_of_month": 7,
-            "statutory_reference": "Rule 30 of Income-tax Rules",
+            "due_dates": _monthly_due_dates(start_year, end_year, 7, march_due_day=30),
+            "statutory_reference": f"Rule 30 of Income-tax Rules ({direct_tax_act})",
             "official_portal": "https://www.incometax.gov.in"
         },
         {
             "category": "Direct Tax",
             "obligation": "Advance Tax Installments",
-            "description": "Quarterly advance tax installments (15% by June 15, 45% by Sept 15, 75% by Dec 15, 100% by March 15)",
-            "statutory_reference": "Section 211 of Income-tax Act / Income-tax Act 2025 transition",
+            "financial_year": fy,
+            "assessment_year": assessment_year,
+            "period_start": period_start,
+            "period_end": period_end,
+            "description": (
+                f"Quarterly advance tax installments for FY {fy} "
+                f"(15% by {start_year}-06-15, 45% by {start_year}-09-15, "
+                f"75% by {start_year}-12-15, 100% by {end_year}-03-15)"
+            ),
+            "due_dates": [
+                f"{start_year}-06-15",
+                f"{start_year}-09-15",
+                f"{start_year}-12-15",
+                f"{end_year}-03-15",
+            ],
+            "statutory_reference": f"Section 211 ({direct_tax_act})",
             "official_portal": "https://www.incometax.gov.in"
         }
     ]

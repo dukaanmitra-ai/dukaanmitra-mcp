@@ -3,20 +3,63 @@ Regression tests for SQLite WAL mode configuration and explicit connection closi
 in mcp_server.get_db().
 """
 
+import base64
 import gc
+import hashlib
+import hmac
+import json
 import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
+
+from fastapi import HTTPException
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import mcp_server
+
+TEST_SECRET = "test-db-connection-secret-2026"
+
+
+def _make_context(
+    uid: str = "user_owner_1",
+    role: str = "owner",
+    tenant_id: str = "tenant_1",
+    human_approved: bool = True,
+) -> mcp_server.VerifiedMcpContext:
+    return mcp_server.VerifiedMcpContext(
+        uid=uid,
+        role=role,
+        tenant_id=tenant_id,
+        human_approved=human_approved,
+    )
+
+
+def _make_signed_context(
+    uid: str = "user_owner_1",
+    role: str = "owner",
+    tenant_id: str = "tenant_1",
+    human_approved: bool = True,
+    secret: str = TEST_SECRET,
+) -> tuple[str, str]:
+    payload = {
+        "uid": uid,
+        "role": role,
+        "tenant_id": tenant_id,
+        "human_approved": human_approved,
+        "exp": int(time.time()) + 300,
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(raw).decode("utf-8").rstrip("=")
+    sig = hmac.new(secret.encode("utf-8"), encoded.encode("utf-8"), hashlib.sha256).hexdigest()
+    return encoded, sig
 
 
 def _init_test_db(db_path: str, num_products: int = 20):
@@ -44,11 +87,13 @@ def _init_test_db(db_path: str, num_products: int = 20):
             items_json TEXT,
             total_amount REAL,
             status TEXT,
+            created_by TEXT,
             created_at TEXT
         );
         CREATE TABLE audit_log (
             id TEXT,
             business_id TEXT,
+            actor_id TEXT,
             action TEXT,
             entity_type TEXT,
             entity_id TEXT,
@@ -66,9 +111,9 @@ def _init_test_db(db_path: str, num_products: int = 20):
         ],
     )
     conn.executemany(
-        "INSERT INTO purchase_orders VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO purchase_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
-            (f"po_{i}", "tenant_1", "Supplier A", "[]", 1000.0, "draft", "2026-01-01T00:00:00Z")
+            (f"po_{i}", "tenant_1", "Supplier A", "[]", 1000.0, "draft", "creator_user", "2026-01-01T00:00:00Z")
             for i in range(40)
         ],
     )
@@ -96,13 +141,24 @@ def _count_live_sqlite_connections() -> int:
 class TestGetDbWalAndConnectionLifecycle(unittest.TestCase):
     def setUp(self):
         self._orig_db_path = mcp_server.DB_PATH
+        self._orig_secret_mod = mcp_server.MCP_GATEWAY_SECRET
+        self._orig_secret_env = os.environ.get("MCP_GATEWAY_SECRET")
         self._tmpdir = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self._tmpdir.name, "test_dukaan.db")
         _init_test_db(self.db_path)
         mcp_server.DB_PATH = self.db_path
+        mcp_server.MCP_GATEWAY_SECRET = TEST_SECRET
+        os.environ["MCP_GATEWAY_SECRET"] = TEST_SECRET
+        mcp_server._RATE_BUCKETS.clear()
 
     def tearDown(self):
         mcp_server.DB_PATH = self._orig_db_path
+        mcp_server.MCP_GATEWAY_SECRET = self._orig_secret_mod
+        if self._orig_secret_env is None:
+            os.environ.pop("MCP_GATEWAY_SECRET", None)
+        else:
+            os.environ["MCP_GATEWAY_SECRET"] = self._orig_secret_env
+        mcp_server._RATE_BUCKETS.clear()
         self._tmpdir.cleanup()
 
     def test_connection_closed_on_normal_exit(self):
@@ -170,21 +226,30 @@ class TestGetDbWalAndConnectionLifecycle(unittest.TestCase):
         self.assertIn("PRAGMA synchronous=NORMAL", executed_sql)
 
     def test_200_calls_with_gc_disabled_leak_zero_fds_and_connections(self):
+        ctx = _make_context()
+        encoded_ctx, sig = _make_signed_context()
         gc.collect()
         gc.disable()
         try:
             for _ in range(200):
-                res = mcp_server.execute_mcp_tool("get_inventory_summary", {"tenant_id": "tenant_1"})
+                mcp_server._RATE_BUCKETS.clear()
+                res = mcp_server.execute_mcp_tool("get_inventory_summary", {}, context=ctx)
                 self.assertEqual(res["total_products"], 20)
             self.assertEqual(_count_open_db_fds(self.db_path), 0)
             self.assertEqual(_count_live_sqlite_connections(), 0)
 
             for _ in range(200):
+                mcp_server._RATE_BUCKETS.clear()
                 req = mcp_server.McpToolCallRequest(
                     tool_name="get_inventory_summary",
-                    arguments={"tenant_id": "tenant_1"},
+                    arguments={},
                 )
-                res = mcp_server.call_mcp_tool(req)
+                res = mcp_server.call_mcp_tool(
+                    req,
+                    x_mcp_context=encoded_ctx,
+                    x_mcp_signature=sig,
+                    idempotency_key=None,
+                )
                 self.assertNotIn("isError", res)
             self.assertEqual(_count_open_db_fds(self.db_path), 0)
             self.assertEqual(_count_live_sqlite_connections(), 0)
@@ -193,19 +258,31 @@ class TestGetDbWalAndConnectionLifecycle(unittest.TestCase):
             gc.collect()
 
     def test_security_policy_exception_closes_connection_without_leak(self):
+        bad_ctx = _make_context(tenant_id="nonexistent")
+        bad_encoded, bad_sig = _make_signed_context(tenant_id="nonexistent")
         gc.collect()
         gc.disable()
         try:
             for _ in range(25):
+                mcp_server._RATE_BUCKETS.clear()
                 with self.assertRaises(mcp_server.SecurityPolicyException):
-                    mcp_server.execute_mcp_tool("get_inventory_summary", {"tenant_id": "nonexistent"})
+                    mcp_server.execute_mcp_tool("get_inventory_summary", {}, context=bad_ctx)
 
+                mcp_server._RATE_BUCKETS.clear()
                 req = mcp_server.McpToolCallRequest(
                     tool_name="get_inventory_summary",
-                    arguments={"tenant_id": "nonexistent"},
+                    arguments={},
                 )
-                resp = mcp_server.call_mcp_tool(req)
-                self.assertTrue(resp.get("isError"))
+                with self.assertRaises(HTTPException) as exc_ctx:
+                    mcp_server.call_mcp_tool(
+                        req,
+                        x_mcp_context=bad_encoded,
+                        x_mcp_signature=bad_sig,
+                        idempotency_key=None,
+                    )
+                self.assertEqual(exc_ctx.exception.status_code, 403)
+                self.assertTrue(exc_ctx.exception.detail.get("isError"))
+                del exc_ctx
 
             self.assertEqual(_count_open_db_fds(self.db_path), 0)
             self.assertEqual(_count_live_sqlite_connections(), 0)
@@ -218,17 +295,17 @@ class TestGetDbWalAndConnectionLifecycle(unittest.TestCase):
 
         def worker(op):
             kind, idx = op
+            ctx = _make_context(uid=f"worker_{kind}_{idx}", role="owner", tenant_id="tenant_1", human_approved=True)
             if kind == "read":
-                res = mcp_server.execute_mcp_tool("get_inventory_summary", {"tenant_id": "tenant_1"})
+                res = mcp_server.execute_mcp_tool("get_inventory_summary", {}, context=ctx)
                 return res["total_products"] == 20
             res = mcp_server.execute_mcp_tool(
                 "approve_purchase_order",
                 {
-                    "tenant_id": "tenant_1",
                     "order_id": f"po_{idx}",
                     "action": "approve",
-                    "approver_role": "owner",
                 },
+                context=ctx,
             )
             return res.get("success") is True
 
@@ -248,6 +325,7 @@ class TestGetDbWalAndConnectionLifecycle(unittest.TestCase):
         import types
 
         captured_conns = []
+        encoded_ctx, sig = _make_signed_context(human_approved=True)
 
         def fake_parse(conn, tenant_id, voice_text):
             captured_conns.append(conn)
@@ -268,18 +346,27 @@ class TestGetDbWalAndConnectionLifecycle(unittest.TestCase):
                 ok_resp = mcp_server.call_mcp_tool(
                     mcp_server.McpToolCallRequest(
                         tool_name="record_voice_transaction",
-                        arguments={"tenant_id": "tenant_1", "voice_text": "OK"},
-                    )
+                        arguments={"voice_text": "OK"},
+                    ),
+                    x_mcp_context=encoded_ctx,
+                    x_mcp_signature=sig,
+                    idempotency_key=None,
                 )
                 self.assertNotIn("isError", ok_resp)
 
-                err_resp = mcp_server.call_mcp_tool(
-                    mcp_server.McpToolCallRequest(
-                        tool_name="record_voice_transaction",
-                        arguments={"tenant_id": "tenant_1", "voice_text": "FAIL"},
+                with self.assertRaises(HTTPException) as exc_ctx:
+                    mcp_server.call_mcp_tool(
+                        mcp_server.McpToolCallRequest(
+                            tool_name="record_voice_transaction",
+                            arguments={"voice_text": "FAIL"},
+                        ),
+                        x_mcp_context=encoded_ctx,
+                        x_mcp_signature=sig,
+                        idempotency_key=None,
                     )
-                )
-                self.assertTrue(err_resp.get("isError"))
+                self.assertEqual(exc_ctx.exception.status_code, 500)
+                self.assertTrue(exc_ctx.exception.detail.get("isError"))
+                del exc_ctx
 
             self.assertEqual(len(captured_conns), 2)
             while captured_conns:
