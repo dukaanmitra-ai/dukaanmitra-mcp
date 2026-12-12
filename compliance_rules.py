@@ -13,27 +13,78 @@ from typing import Dict, List, Any, Optional
 GSTIN_REGEX = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$")
 PAN_REGEX = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]{1}$")
 
-# Indian State Codes under GST
+GSTIN_CHECKSUM_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+# Indian State Codes under GST (37 active jurisdictions)
 STATE_CODES = {
-    "01": "Jammu & Kashmir", "02": "Himachal Pradesh", "03": "Punjab", "04": "Chandigarh",
-    "05": "Uttarakhand", "06": "Haryana", "07": "Delhi", "08": "Rajasthan",
-    "09": "Uttar Pradesh", "10": "Bihar", "19": "West Bengal", "24": "Gujarat",
-    "27": "Maharashtra", "29": "Karnataka", "33": "Tamil Nadu", "36": "Telangana"
+    "01": "Jammu & Kashmir",
+    "02": "Himachal Pradesh",
+    "03": "Punjab",
+    "04": "Chandigarh",
+    "05": "Uttarakhand",
+    "06": "Haryana",
+    "07": "Delhi",
+    "08": "Rajasthan",
+    "09": "Uttar Pradesh",
+    "10": "Bihar",
+    "11": "Sikkim",
+    "12": "Arunachal Pradesh",
+    "13": "Nagaland",
+    "14": "Manipur",
+    "15": "Mizoram",
+    "16": "Tripura",
+    "17": "Meghalaya",
+    "18": "Assam",
+    "19": "West Bengal",
+    "20": "Jharkhand",
+    "21": "Odisha",
+    "22": "Chhattisgarh",
+    "23": "Madhya Pradesh",
+    "24": "Gujarat",
+    "26": "Dadra & Nagar Haveli and Daman & Diu",
+    "27": "Maharashtra",
+    "29": "Karnataka",
+    "30": "Goa",
+    "31": "Lakshadweep",
+    "32": "Kerala",
+    "33": "Tamil Nadu",
+    "34": "Puducherry",
+    "35": "Andaman & Nicobar Islands",
+    "36": "Telangana",
+    "37": "Andhra Pradesh",
+    "38": "Ladakh",
+    "97": "Other Territory",
 }
 
 # Standard GST Tax Slabs (Goods & Services)
 STANDARD_TAX_SLABS = [0.0, 5.0, 12.0, 18.0, 28.0]
+
+
+def _compute_gstin_checksum(gstin_prefix: str) -> str:
+    """Computes the 15th GSTIN check character using base-36 alternating weights (1, 2)."""
+    total = 0
+    for idx, ch in enumerate(gstin_prefix):
+        code_point = GSTIN_CHECKSUM_CHARS.index(ch)
+        factor = 1 if idx % 2 == 0 else 2
+        product = code_point * factor
+        total += (product // 36) + (product % 36)
+    check_code_point = (36 - (total % 36)) % 36
+    return GSTIN_CHECKSUM_CHARS[check_code_point]
+
 
 def validate_gstin(gstin: str) -> Dict[str, Any]:
     if not gstin or not isinstance(gstin, str):
         return {"valid": False, "error": "GSTIN cannot be empty"}
     gstin = gstin.strip().upper()
     if not GSTIN_REGEX.match(gstin):
-        return {"valid": False, "error": "Invalid GSTIN format (must be 15-character alphanumeric format: 22AAAAA0000A1Z5)"}
+        return {"valid": False, "error": "Invalid GSTIN format (must be 15-character alphanumeric format: 22AAAAA0000A1ZC)"}
     state_code = gstin[:2]
     pan = gstin[2:12]
     if state_code not in STATE_CODES:
         return {"valid": False, "error": f"Unknown state code prefix '{state_code}' in GSTIN"}
+    expected_checksum = _compute_gstin_checksum(gstin[:14])
+    if gstin[14] != expected_checksum:
+        return {"valid": False, "error": "Invalid GSTIN checksum digit"}
     return {
         "valid": True,
         "gstin": gstin,
@@ -133,6 +184,7 @@ def match_gstr2b(
                     "invoice_number": inv_no,
                     "book_value": pr_val,
                     "gstr2b_value": g2b_val,
+                    "tax_amount": round(min(pr_tax, g2b_tax), 2),
                     "itc_eligible": True,
                     "status": "MATCHED"
                 })
@@ -169,7 +221,7 @@ def match_gstr2b(
                 "action_required": "Confirm if purchase bill was received and record in books"
             })
 
-    total_eligible_itc = sum(m.get("book_value", 0) for m in matched)
+    total_eligible_itc = sum(m.get("tax_amount", 0) for m in matched)
     itc_at_risk = sum(m.get("tax_amount", 0) for m in missing_in_2b)
 
     return {
@@ -179,6 +231,7 @@ def match_gstr2b(
             "value_mismatch_count": len(value_mismatches),
             "missing_in_2b_count": len(missing_in_2b),
             "missing_in_books_count": len(missing_in_books),
+            "total_eligible_itc": round(total_eligible_itc, 2),
             "itc_at_risk_amount": round(itc_at_risk, 2)
         },
         "matched": matched,
