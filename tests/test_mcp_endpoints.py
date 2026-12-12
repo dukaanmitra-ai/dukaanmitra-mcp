@@ -17,13 +17,14 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
 from fastapi.testclient import TestClient
-
+import compliance_rules
 import mcp_server
 from main import app
 
@@ -604,6 +605,238 @@ class TestHardenedMcpGateway(unittest.TestCase):
             self.assertIn("created_by", po_cols)
             self.assertIn("actor_id", aud_cols)
             self.assertIn("mcp_idempotency_keys", tables)
+
+    # ------------------------------------------------------------------
+    # 6. Lifespan DB Init, PO Conflict Guard, GST Rules & FY Validation
+    # ------------------------------------------------------------------
+
+    def test_14_lifespan_initializes_sqlite_tables(self):
+        fresh_db = os.path.join(self._tmpdir.name, "nested", "lifespan.db")
+        mcp_server.DB_PATH = fresh_db
+        with TestClient(app):
+            with mcp_server.get_db() as conn:
+                tables = {
+                    row["name"]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+        self.assertTrue(
+            {
+                "businesses",
+                "products",
+                "purchase_orders",
+                "audit_log",
+                "ledger_entries",
+                "mcp_idempotency_keys",
+            }.issubset(tables)
+        )
+        # Calling init_db() again is idempotent.
+        mcp_server.init_db()
+
+    def test_15_purchase_order_unique_ids_and_conflict_guard(self):
+        maker_headers = make_signed_headers(uid="u_po_maker", role="staff", tenant_id="biz_alpha")
+        checker_headers = make_signed_headers(
+            uid="u_po_checker", role="owner", tenant_id="biz_alpha", human_approved=True
+        )
+        items = [{"product_id": "prod_1", "quantity": 10, "unit_cost": 400}]
+
+        res1 = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "create_purchase_order_draft",
+                "arguments": {"supplier_name": "Agro Traders", "items": items},
+            },
+            headers=maker_headers,
+        )
+        res2 = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "create_purchase_order_draft",
+                "arguments": {"supplier_name": "Agro Traders", "items": items},
+            },
+            headers=maker_headers,
+        )
+        self.assertEqual(res1.status_code, 200)
+        self.assertEqual(res2.status_code, 200)
+        po1 = json.loads(res1.json()["content"][0]["text"])
+        po2 = json.loads(res2.json()["content"][0]["text"])
+        self.assertNotEqual(po1["order_id"], po2["order_id"])
+        self.assertTrue(po1["order_id"].startswith("po_"))
+
+        # Invalid action -> HTTP 400
+        bad_action_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "approve_purchase_order",
+                "arguments": {"order_id": po1["order_id"], "action": "delete"},
+            },
+            headers=checker_headers,
+        )
+        self.assertEqual(bad_action_res.status_code, 400)
+        self.assertTrue(bad_action_res.json()["detail"]["isError"])
+
+        # Approve PO 1 -> HTTP 200
+        approve_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "approve_purchase_order",
+                "arguments": {"order_id": po1["order_id"], "action": "approve"},
+            },
+            headers=checker_headers,
+        )
+        self.assertEqual(approve_res.status_code, 200)
+        self.assertEqual(
+            json.loads(approve_res.json()["content"][0]["text"])["status"], "approved"
+        )
+
+        # Re-approving / rejecting a non-draft PO -> HTTP 409 Conflict
+        conflict_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "approve_purchase_order",
+                "arguments": {"order_id": po1["order_id"], "action": "reject"},
+            },
+            headers=checker_headers,
+        )
+        self.assertEqual(conflict_res.status_code, 409)
+        conflict_detail = conflict_res.json()["detail"]
+        self.assertTrue(conflict_detail["isError"])
+        self.assertEqual(conflict_detail["error"], "ConflictError")
+
+        # Rejecting a draft PO succeeds
+        reject_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "approve_purchase_order",
+                "arguments": {"order_id": po2["order_id"], "action": "reject"},
+            },
+            headers=checker_headers,
+        )
+        self.assertEqual(reject_res.status_code, 200)
+        self.assertEqual(
+            json.loads(reject_res.json()["content"][0]["text"])["status"], "rejected"
+        )
+
+    def test_16_gst_state_codes_and_invoice_validation(self):
+        self.assertEqual(len(compliance_rules.STATE_CODES), 38)
+        for code in [f"{i:02d}" for i in range(1, 39)]:
+            self.assertIn(code, compliance_rules.STATE_CODES)
+
+        headers = make_signed_headers(uid="u_gst", role="owner", tenant_id="biz_alpha")
+        # Inter-state invoice using state codes: 22 (Chhattisgarh) -> 38 (Ladakh)
+        res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "validate_gst_invoice",
+                "arguments": {
+                    "supplier_gstin": "22AAAAA0000A1Z5",
+                    "recipient_gstin": "38BBBBB1111B1Z2",
+                    "taxable_value": 1000.0,
+                    "gst_rate": 18.0,
+                },
+            },
+            headers=headers,
+        )
+        self.assertEqual(res.status_code, 200)
+        data = json.loads(res.json()["content"][0]["text"])
+        self.assertTrue(data["valid"])
+        self.assertEqual(data["supplier"]["state_name"], "Chhattisgarh")
+        self.assertEqual(data["recipient"]["state_name"], "Ladakh")
+        self.assertTrue(data["tax_breakdown"]["is_interstate"])
+        self.assertEqual(data["tax_breakdown"]["igst_amount"], 180.0)
+
+        # GSTR-2B reconciliation tool
+        g2b_res = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={
+                "tool_name": "reconcile_gstr2b",
+                "arguments": {
+                    "purchase_register": [
+                        {
+                            "supplier_gstin": "32AAAAA0000A1Z5",
+                            "invoice_number": "INV-1",
+                            "taxable_value": 500.0,
+                            "tax_amount": 90.0,
+                        }
+                    ],
+                    "gstr2b_records": [
+                        {
+                            "supplier_gstin": "32AAAAA0000A1Z5",
+                            "invoice_number": "INV-1",
+                            "taxable_value": 500.0,
+                            "tax_amount": 90.0,
+                        }
+                    ],
+                },
+            },
+            headers=headers,
+        )
+        self.assertEqual(g2b_res.status_code, 200)
+        g2b_data = json.loads(g2b_res.json()["content"][0]["text"])
+        self.assertEqual(g2b_data["summary"]["matched_count"], 1)
+
+    def test_17_compliance_calendar_honors_and_validates_financial_year(self):
+        headers = make_signed_headers(uid="u_fy", role="owner", tenant_id="biz_alpha")
+        res_25 = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={"tool_name": "get_compliance_deadlines", "arguments": {"financial_year": "2025-26"}},
+            headers=headers,
+        )
+        res_26 = self.client.post(
+            "/api/v1/mcp/tools/call",
+            json={"tool_name": "get_compliance_deadlines", "arguments": {"financial_year": "2026-27"}},
+            headers=headers,
+        )
+        self.assertEqual(res_25.status_code, 200)
+        self.assertEqual(res_26.status_code, 200)
+
+        cal_25 = json.loads(res_25.json()["content"][0]["text"])
+        cal_26 = json.loads(res_26.json()["content"][0]["text"])
+        self.assertEqual(cal_25["financial_year"], "2025-26")
+        self.assertEqual(cal_26["financial_year"], "2026-27")
+
+        gstr1_25 = cal_25["obligations"][0]
+        gstr1_26 = cal_26["obligations"][0]
+        self.assertEqual(gstr1_25["period_start"], "2025-04-01")
+        self.assertEqual(gstr1_25["period_end"], "2026-03-31")
+        self.assertEqual(gstr1_25["assessment_year"], "2026-27")
+        self.assertEqual(gstr1_25["due_dates"][0], "2025-05-11")
+        self.assertEqual(gstr1_25["due_dates"][-1], "2026-04-11")
+
+        self.assertEqual(gstr1_26["period_start"], "2026-04-01")
+        self.assertEqual(gstr1_26["period_end"], "2027-03-31")
+        self.assertEqual(gstr1_26["assessment_year"], "2027-28")
+        self.assertEqual(gstr1_26["due_dates"][0], "2026-05-11")
+        self.assertEqual(gstr1_26["due_dates"][-1], "2027-04-11")
+
+        adv_25 = cal_25["obligations"][-1]
+        self.assertEqual(
+            adv_25["due_dates"],
+            ["2025-06-15", "2025-09-15", "2025-12-15", "2026-03-15"],
+        )
+
+        # Invalid financial_year strings -> HTTP 400
+        for bad_fy in ["2026", "2025-27", "FY2026-27", "abcd-ef", ""]:
+            bad_res = self.client.post(
+                "/api/v1/mcp/tools/call",
+                json={"tool_name": "get_compliance_deadlines", "arguments": {"financial_year": bad_fy}},
+                headers=headers,
+            )
+            self.assertEqual(bad_res.status_code, 400, f"Expected 400 for financial_year={bad_fy!r}")
+            self.assertTrue(bad_res.json()["detail"]["isError"])
+
+    def test_18_unexpected_runtime_error_maps_to_500(self):
+        headers = make_signed_headers(uid="u_err", role="owner", tenant_id="biz_alpha")
+        with patch.object(mcp_server, "execute_mcp_tool", side_effect=RuntimeError("boom")):
+            res_500 = self.client.post(
+                "/api/v1/mcp/tools/call",
+                json={"tool_name": "get_compliance_deadlines", "arguments": {}},
+                headers=headers,
+            )
+            self.assertEqual(res_500.status_code, 500)
+            self.assertTrue(res_500.json()["detail"]["isError"])
+            self.assertEqual(res_500.json()["detail"]["error"], "RuntimeError")
 
 
 if __name__ == "__main__":

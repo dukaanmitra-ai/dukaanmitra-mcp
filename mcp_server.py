@@ -67,11 +67,14 @@ _RATE_BUCKETS: Dict[str, List[float]] = {}
 
 
 def get_db() -> sqlite3.Connection:
+    if DB_PATH != ":memory:":
+        parent_dir = os.path.dirname(os.path.abspath(DB_PATH))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
-
 
 def ensure_mcp_schema(conn: sqlite3.Connection) -> None:
     """
@@ -122,10 +125,10 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS businesses (
                 id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
                 kind TEXT NOT NULL DEFAULT 'retail',
                 currency TEXT NOT NULL DEFAULT 'INR',
-                created_at TEXT NOT NULL
+                created_at TEXT
             );
             CREATE TABLE IF NOT EXISTS products (
                 id TEXT PRIMARY KEY,
@@ -136,10 +139,10 @@ def init_db() -> None:
                 unit TEXT NOT NULL DEFAULT 'pcs',
                 quantity REAL NOT NULL DEFAULT 0,
                 reorder_level REAL NOT NULL DEFAULT 0,
-                cost_price REAL,
-                selling_price REAL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
+                cost_price REAL DEFAULT 0,
+                selling_price REAL DEFAULT 0,
+                created_at TEXT,
+                updated_at TEXT,
                 FOREIGN KEY(business_id) REFERENCES businesses(id)
             );
             CREATE TABLE IF NOT EXISTS purchase_orders (
@@ -147,7 +150,7 @@ def init_db() -> None:
                 business_id TEXT NOT NULL,
                 supplier_name TEXT NOT NULL,
                 items_json TEXT NOT NULL,
-                total_amount REAL NOT NULL,
+                total_amount REAL NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'draft',
                 created_by TEXT,
                 created_at TEXT NOT NULL,
@@ -185,6 +188,10 @@ class SecurityPolicyException(Exception):
     def __init__(self, message: str, status_code: int = 403):
         super().__init__(message)
         self.status_code = status_code
+
+
+class ConflictError(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -367,7 +374,7 @@ def _write_mcp_audit(
         "INSERT INTO audit_log (id, business_id, actor_id, action, entity_type, entity_id, details_json, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            f"aud_{uuid.uuid4().hex[:16]}",
+            f"aud_{uuid.uuid4().hex}",
             tenant_id,
             actor_id,
             action,
@@ -696,7 +703,7 @@ def execute_mcp_tool(
                     raise SecurityPolicyException("Item quantity must be > 0 and cost >= 0.", status_code=400)
                 total_amount += qty * cost
 
-            po_id = f"po_{uuid.uuid4().hex[:12]}"
+            po_id = f"po_{uuid.uuid4().hex}"
             now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 "INSERT INTO purchase_orders (id, business_id, supplier_name, items_json, total_amount, status, created_by, created_at) "
@@ -747,11 +754,20 @@ def execute_mcp_tool(
                     status_code=403,
                 )
 
+            if row["status"] != "draft":
+                raise ConflictError(
+                    f"Purchase order '{order_id}' cannot be {action}d because its status is '{row['status']}' (only 'draft' orders can be modified)."
+                )
+
             new_status = "approved" if action == "approve" else "rejected"
-            conn.execute(
-                "UPDATE purchase_orders SET status=? WHERE id=? AND business_id=?",
+            cursor = conn.execute(
+                "UPDATE purchase_orders SET status=? WHERE id=? AND business_id=? AND status='draft'",
                 (new_status, order_id, tenant_id),
             )
+            if cursor.rowcount == 0:
+                raise ConflictError(
+                    f"Purchase order '{order_id}' could not be updated because it is no longer in 'draft' status."
+                )
             _write_mcp_audit(
                 conn,
                 tenant_id,
@@ -887,7 +903,6 @@ def execute_mcp_tool(
 
 mcp_router = APIRouter(tags=["Model Context Protocol (MCP) & External AI Integration"])
 
-
 class McpToolCallRequest(BaseModel):
     tool_name: str
     arguments: Dict[str, Any] = {}
@@ -927,7 +942,14 @@ def list_mcp_tools(
     try:
         ctx = verify_signed_mcp_context(x_mcp_context, x_mcp_signature)
     except SecurityPolicyException as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "isError": True,
+                "error": "SecurityPolicyException",
+                "message": str(exc),
+            },
+        )
 
     allowed_tools = [
         t
@@ -966,7 +988,45 @@ def call_mcp_tool(
                 "text": json.dumps(res, ensure_ascii=False),
             }]
         }
+    except HTTPException:
+        raise
     except SecurityPolicyException as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
-    except Exception:
-        raise HTTPException(status_code=500, detail="MCP tool execution failed.")
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "isError": True,
+                "error": "SecurityPolicyException",
+                "message": str(exc),
+                "tool_name": body.tool_name,
+            },
+        )
+    except ConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "isError": True,
+                "error": "ConflictError",
+                "message": str(exc),
+                "tool_name": body.tool_name,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "isError": True,
+                "error": "ValueError",
+                "message": str(exc),
+                "tool_name": body.tool_name,
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "isError": True,
+                "error": type(exc).__name__,
+                "message": "MCP tool execution failed.",
+                "tool_name": body.tool_name,
+            },
+        )
