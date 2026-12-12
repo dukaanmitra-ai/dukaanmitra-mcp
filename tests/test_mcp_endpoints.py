@@ -720,9 +720,11 @@ class TestHardenedMcpGateway(unittest.TestCase):
         )
 
     def test_16_gst_state_codes_and_invoice_validation(self):
-        self.assertEqual(len(compliance_rules.STATE_CODES), 38)
-        for code in [f"{i:02d}" for i in range(1, 39)]:
-            self.assertIn(code, compliance_rules.STATE_CODES)
+        expected_codes = {f"{i:02d}" for i in range(1, 39) if i not in (25, 28)} | {"97"}
+        self.assertEqual(len(compliance_rules.STATE_CODES), 37)
+        self.assertEqual(set(compliance_rules.STATE_CODES.keys()), expected_codes)
+        self.assertNotIn("25", compliance_rules.STATE_CODES)
+        self.assertNotIn("28", compliance_rules.STATE_CODES)
 
         headers = make_signed_headers(uid="u_gst", role="owner", tenant_id="biz_alpha")
         # Inter-state invoice using state codes: 22 (Chhattisgarh) -> 38 (Ladakh)
@@ -731,8 +733,8 @@ class TestHardenedMcpGateway(unittest.TestCase):
             json={
                 "tool_name": "validate_gst_invoice",
                 "arguments": {
-                    "supplier_gstin": "22AAAAA0000A1Z5",
-                    "recipient_gstin": "38BBBBB1111B1Z2",
+                    "supplier_gstin": "22AAAAA0000A1ZC",
+                    "recipient_gstin": "38BBBBB1111B1ZK",
                     "taxable_value": 1000.0,
                     "gst_rate": 18.0,
                 },
@@ -755,7 +757,7 @@ class TestHardenedMcpGateway(unittest.TestCase):
                 "arguments": {
                     "purchase_register": [
                         {
-                            "supplier_gstin": "32AAAAA0000A1Z5",
+                            "supplier_gstin": "32AAAAA0000A1ZB",
                             "invoice_number": "INV-1",
                             "taxable_value": 500.0,
                             "tax_amount": 90.0,
@@ -763,7 +765,7 @@ class TestHardenedMcpGateway(unittest.TestCase):
                     ],
                     "gstr2b_records": [
                         {
-                            "supplier_gstin": "32AAAAA0000A1Z5",
+                            "supplier_gstin": "32AAAAA0000A1ZB",
                             "invoice_number": "INV-1",
                             "taxable_value": 500.0,
                             "tax_amount": 90.0,
@@ -776,6 +778,7 @@ class TestHardenedMcpGateway(unittest.TestCase):
         self.assertEqual(g2b_res.status_code, 200)
         g2b_data = json.loads(g2b_res.json()["content"][0]["text"])
         self.assertEqual(g2b_data["summary"]["matched_count"], 1)
+        self.assertEqual(g2b_data["summary"]["total_eligible_itc"], 90.0)
 
     def test_17_compliance_calendar_honors_and_validates_financial_year(self):
         headers = make_signed_headers(uid="u_fy", role="owner", tenant_id="biz_alpha")
