@@ -3,10 +3,15 @@ DukaanMitra MCP Tool Gateway & Agent Interface
 Implements standard Model Context Protocol (MCP) typed tools with Zero Trust tenant scoping,
 policy checks, and maker-checker approval controls.
 """
-import json, sqlite3, os
+import json, sqlite3, os, hashlib, hmac, base64, time
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone, timedelta
 from compliance_rules import validate_gstin, calculate_gst_breakdown, match_gstr2b, get_compliance_calendar
+
+try:
+    import requests
+except ImportError:
+    requests = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
@@ -20,12 +25,164 @@ def get_db():
 class SecurityPolicyException(Exception):
     pass
 
+VALID_LEGACY_ROLES = {"owner", "manager", "staff"}
+VALID_RBAC_ROLES = {"super_admin", "sales_rep", "delivery_lead", "finance", "client"}
+ALL_VALID_ROLES = VALID_LEGACY_ROLES | VALID_RBAC_ROLES
+
+ROLE_ALLOWED_DOMAINS = {
+    "super_admin": {"finance", "merchant", "growth", "delivery", "platform"},
+    "finance": {"finance"},
+    "sales_rep": {"growth"},
+    "delivery_lead": {"delivery"},
+    "client": {"merchant"},
+    "owner": {"merchant"},
+    "manager": {"merchant"},
+    "staff": set(),
+}
+
+BLOCKED_CONSUMER_MUTATIONS = {
+    "direct_whatsapp_broadcast",
+    "storefront_price_change",
+    "direct_consumer_mutation",
+    "bulk_whatsapp_blast",
+    "auto_price_override",
+}
+
+def _normalize_rbac_role(actor_role: str) -> str:
+    if actor_role in ("owner", "manager"):
+        return "client"
+    return actor_role
+
+def _ensure_loop_tables(conn: sqlite3.Connection):
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS operational_loops (
+            id TEXT PRIMARY KEY,
+            business_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            role_scope TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            cron_expression TEXT NOT NULL,
+            schedule_label TEXT,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            webhook_url TEXT NOT NULL,
+            guardrail_policy TEXT NOT NULL DEFAULT 'Draft-only, no direct consumer mutations',
+            paused_at TEXT,
+            last_run_at TEXT,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS loop_runs (
+            id TEXT PRIMARY KEY,
+            loop_id TEXT NOT NULL,
+            business_id TEXT NOT NULL,
+            idempotency_key TEXT UNIQUE NOT NULL,
+            trigger_type TEXT NOT NULL,
+            triggered_by_role TEXT NOT NULL,
+            status TEXT NOT NULL,
+            guardrail_reason TEXT,
+            payload_json TEXT,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS audit_log (
+            id TEXT PRIMARY KEY,
+            business_id TEXT,
+            action TEXT NOT NULL,
+            entity_type TEXT,
+            entity_id TEXT,
+            details_json TEXT,
+            created_at TEXT NOT NULL
+        )"""
+    )
+
+def _sign_core_auth_headers(tenant_id: str, actor_role: str, actor_uid: str = "mcp-gateway") -> Dict[str, str]:
+    secret = os.getenv("CORE_ENGINE_INTERNAL_SECRET", "").strip()
+    if not secret:
+        return {}
+    payload = {
+        "uid": actor_uid,
+        "role": _normalize_rbac_role(actor_role),
+        "shopId": tenant_id,
+        "storeId": tenant_id,
+        "exp": int(time.time()) + 60,
+    }
+    encoded = base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("ascii").rstrip("=")
+    sig = hmac.new(secret.encode("utf-8"), encoded.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {
+        "Content-Type": "application/json",
+        "X-Core-Auth-Context": encoded,
+        "X-Core-Auth-Signature": sig,
+    }
+
 def verify_tenant_access(conn: sqlite3.Connection, tenant_id: str, actor_role: Optional[str] = None):
     row = conn.execute("SELECT id FROM businesses WHERE id=?", (tenant_id,)).fetchone()
     if not row:
         raise SecurityPolicyException(f"Tenant isolation error: Business '{tenant_id}' does not exist or access denied.")
-    if actor_role and actor_role not in ["owner", "manager", "staff"]:
+    if actor_role is not None and actor_role not in ALL_VALID_ROLES:
         raise SecurityPolicyException(f"Authorization error: Role '{actor_role}' does not have sufficient permissions.")
+
+def verify_loop_role_access(
+    conn: sqlite3.Connection,
+    tenant_id: str,
+    actor_role: Optional[str],
+    target_domain: Optional[str] = None,
+    target_business_id: Optional[str] = None,
+    action: str = "ACCESS",
+):
+    if not actor_role:
+        raise SecurityPolicyException("Authorization error: actor_role is required for operational loop tools.")
+    verify_tenant_access(conn, tenant_id, actor_role)
+    if actor_role == "super_admin":
+        return
+
+    allowed_domains = ROLE_ALLOWED_DOMAINS.get(actor_role, set())
+    if not allowed_domains:
+        _record_loop_audit(conn, tenant_id, "LOOP_ACCESS_DENIED", None, {"actor_role": actor_role, "action": action})
+        raise SecurityPolicyException(
+            f"Authorization error: Role '{actor_role}' is not permitted to {action.lower()} operational loops."
+        )
+
+    if target_domain and target_domain not in allowed_domains:
+        _record_loop_audit(
+            conn,
+            tenant_id,
+            "LOOP_ACCESS_DENIED",
+            None,
+            {"actor_role": actor_role, "target_domain": target_domain, "action": action},
+        )
+        raise SecurityPolicyException(
+            f"Authorization error: Role '{actor_role}' cannot {action.lower()} loops in domain '{target_domain}'."
+        )
+
+    if target_business_id and target_business_id != tenant_id:
+        _record_loop_audit(
+            conn,
+            tenant_id,
+            "LOOP_TENANT_DENIED",
+            None,
+            {"actor_role": actor_role, "target_business_id": target_business_id, "action": action},
+        )
+        raise SecurityPolicyException(
+            f"Tenant isolation error: Loop belongs to '{target_business_id}', not '{tenant_id}'."
+        )
+
+def _record_loop_audit(
+    conn: sqlite3.Connection,
+    tenant_id: str,
+    action: str,
+    entity_id: Optional[str],
+    details: Dict[str, Any],
+):
+    _ensure_loop_tables(conn)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    audit_id = "aud_" + hashlib.sha256(f"{tenant_id}:{action}:{entity_id}:{now_iso}".encode()).hexdigest()[:16]
+    conn.execute(
+        "INSERT INTO audit_log (id, business_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (audit_id, tenant_id, action, "operational_loop", entity_id, json.dumps(details), now_iso),
+    )
+    conn.commit()
 
 # ==============================================================================
 # MCP Tool Registry & Declarations
@@ -130,6 +287,63 @@ MCP_TOOL_DEFINITIONS = [
             "properties": {
                 "financial_year": {"type": "string", "default": "2026-27"}
             }
+        }
+    },
+    {
+        "name": "list_operational_loops",
+        "description": "Lists recurring operational loops scoped by tenant isolation and 5-tier RBAC role.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string", "description": "Tenant/Business ID"},
+                "actor_role": {
+                    "type": "string",
+                    "enum": ["super_admin", "sales_rep", "delivery_lead", "finance", "client", "owner", "manager"],
+                    "description": "Verified caller role"
+                },
+                "domain": {"type": "string", "description": "Optional domain filter (finance, merchant, growth, delivery)"},
+                "status": {"type": "string", "description": "Optional status filter (ACTIVE, PAUSED)"}
+            },
+            "required": ["tenant_id", "actor_role"]
+        }
+    },
+    {
+        "name": "trigger_operational_loop",
+        "description": "Triggers an authorized operational loop with deterministic idempotency key and maker-checker guardrails.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string", "description": "Tenant/Business ID"},
+                "actor_role": {
+                    "type": "string",
+                    "enum": ["super_admin", "sales_rep", "delivery_lead", "finance", "client", "owner", "manager"],
+                    "description": "Verified caller role"
+                },
+                "loop_id": {"type": "string", "description": "Target OperationalLoop ID"},
+                "idempotency_key": {"type": "string", "description": "Optional deterministic idempotency key"},
+                "requested_action": {"type": "string", "description": "Optional action tag evaluated by guardrails"},
+                "approval_id": {"type": "string", "description": "Maker-checker approval ID if consumer mutation is requested"},
+                "payload": {"type": "object", "description": "Optional payload forwarded to n8n"}
+            },
+            "required": ["tenant_id", "actor_role", "loop_id"]
+        }
+    },
+    {
+        "name": "pause_operational_loop",
+        "description": "Immediately pauses an authorized operational loop, removing its repeatable schedule and recording an audit entry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string", "description": "Tenant/Business ID"},
+                "actor_role": {
+                    "type": "string",
+                    "enum": ["super_admin", "sales_rep", "delivery_lead", "finance", "client", "owner", "manager"],
+                    "description": "Verified caller role"
+                },
+                "loop_id": {"type": "string", "description": "Target OperationalLoop ID"},
+                "reason": {"type": "string", "description": "Audit reason for pausing the loop"}
+            },
+            "required": ["tenant_id", "actor_role", "loop_id"]
         }
     }
 ]
@@ -274,6 +488,199 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
             fy = arguments.get("financial_year", "2026-27")
             calendar = get_compliance_calendar(fy)
             return {"financial_year": fy, "obligations": calendar}
+
+        elif tool_name == "list_operational_loops":
+            actor_role = arguments.get("actor_role")
+            domain_filter = arguments.get("domain")
+            status_filter = arguments.get("status")
+            verify_loop_role_access(conn, tenant_id, actor_role, target_domain=domain_filter, action="LIST")
+
+            core_url = os.getenv("CORE_ENGINE_URL", "").strip().rstrip("/")
+            if core_url and requests is not None:
+                headers = _sign_core_auth_headers(tenant_id, actor_role)
+                params = {"storeId": tenant_id}
+                if domain_filter:
+                    params["domain"] = domain_filter
+                if status_filter:
+                    params["status"] = status_filter
+                resp = requests.get(f"{core_url}/api/loops", params=params, headers=headers, timeout=10)
+                if resp.status_code == 403:
+                    raise SecurityPolicyException(resp.json().get("error", "Forbidden by Core Engine RBAC."))
+                resp.raise_for_status()
+                return resp.json()
+
+            _ensure_loop_tables(conn)
+            query = "SELECT * FROM operational_loops WHERE 1=1"
+            params_list: List[Any] = []
+            if actor_role != "super_admin":
+                allowed_domains = sorted(ROLE_ALLOWED_DOMAINS.get(actor_role, set()))
+                placeholders = ",".join("?" for _ in allowed_domains)
+                query += f" AND business_id=? AND domain IN ({placeholders})"
+                params_list.append(tenant_id)
+                params_list.extend(allowed_domains)
+            elif tenant_id:
+                query += " AND business_id=?"
+                params_list.append(tenant_id)
+
+            if domain_filter:
+                query += " AND domain=?"
+                params_list.append(domain_filter)
+            if status_filter:
+                query += " AND status=?"
+                params_list.append(status_filter.upper())
+
+            rows = conn.execute(query, tuple(params_list)).fetchall()
+            loops = [dict(r) for r in rows]
+            return {
+                "tenant_id": tenant_id,
+                "actor_role": actor_role,
+                "count": len(loops),
+                "loops": loops,
+            }
+
+        elif tool_name == "trigger_operational_loop":
+            actor_role = arguments.get("actor_role")
+            loop_id = arguments.get("loop_id")
+            requested_action = str(arguments.get("requested_action") or "").strip().lower()
+            approval_id = arguments.get("approval_id")
+            payload = arguments.get("payload") or {}
+
+            verify_loop_role_access(conn, tenant_id, actor_role, action="TRIGGER")
+
+            core_url = os.getenv("CORE_ENGINE_URL", "").strip().rstrip("/")
+            if core_url and requests is not None:
+                headers = _sign_core_auth_headers(tenant_id, actor_role)
+                resp = requests.post(
+                    f"{core_url}/api/loops/{loop_id}/trigger",
+                    headers=headers,
+                    json={
+                        "triggerType": "MCP",
+                        "idempotencyKey": arguments.get("idempotency_key"),
+                        "requestedAction": requested_action or None,
+                        "approvalId": approval_id,
+                        "payload": payload,
+                    },
+                    timeout=10,
+                )
+                if resp.status_code == 403:
+                    raise SecurityPolicyException(resp.json().get("error", "Forbidden by Core Engine RBAC."))
+                return resp.json()
+
+            _ensure_loop_tables(conn)
+            row = conn.execute("SELECT * FROM operational_loops WHERE id=?", (loop_id,)).fetchone()
+            if not row:
+                return {"success": False, "error": f"Operational loop '{loop_id}' not found."}
+            loop = dict(row)
+
+            verify_loop_role_access(
+                conn,
+                tenant_id,
+                actor_role,
+                target_domain=loop["domain"],
+                target_business_id=loop["business_id"],
+                action="TRIGGER",
+            )
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            idem_key = arguments.get("idempotency_key") or hashlib.sha256(
+                f"{loop_id}:mcp:{int(time.time() // 60)}:{actor_role}".encode("utf-8")
+            ).hexdigest()
+
+            existing_run = conn.execute("SELECT * FROM loop_runs WHERE idempotency_key=?", (idem_key,)).fetchone()
+            if existing_run:
+                return {"success": True, "deduplicated": True, "run": dict(existing_run)}
+
+            # Guardrail check for unvalidated direct consumer-channel mutations
+            is_consumer_mutation = (
+                requested_action in BLOCKED_CONSUMER_MUTATIONS
+                or bool(payload.get("directConsumerMutation"))
+            )
+            if is_consumer_mutation and not (isinstance(approval_id, str) and approval_id.strip()):
+                run_id = "run_" + hashlib.sha256(f"{loop_id}:{idem_key}".encode()).hexdigest()[:12]
+                reason = "Blocked by guardrail: unvalidated external consumer-channel mutations require maker-checker approval."
+                conn.execute(
+                    """INSERT INTO loop_runs (id, loop_id, business_id, idempotency_key, trigger_type, triggered_by_role, status, guardrail_reason, payload_json, created_at)
+                       VALUES (?, ?, ?, ?, 'MCP', ?, 'BLOCKED_BY_GUARDRAIL', ?, ?, ?)""",
+                    (run_id, loop_id, loop["business_id"], idem_key, actor_role, reason, json.dumps(payload), now_iso),
+                )
+                _record_loop_audit(conn, tenant_id, "LOOP_GUARDRAIL_BLOCKED", loop_id, {"run_id": run_id, "reason": reason})
+                return {
+                    "success": False,
+                    "status": "BLOCKED_BY_GUARDRAIL",
+                    "run_id": run_id,
+                    "idempotency_key": idem_key,
+                    "error": reason,
+                }
+
+            run_id = "run_" + hashlib.sha256(f"{loop_id}:{idem_key}".encode()).hexdigest()[:12]
+            conn.execute(
+                """INSERT INTO loop_runs (id, loop_id, business_id, idempotency_key, trigger_type, triggered_by_role, status, guardrail_reason, payload_json, created_at)
+                   VALUES (?, ?, ?, ?, 'MCP', ?, 'COMPLETED', NULL, ?, ?)""",
+                (run_id, loop_id, loop["business_id"], idem_key, actor_role, json.dumps(payload), now_iso),
+            )
+            conn.execute("UPDATE operational_loops SET last_run_at=? WHERE id=?", (now_iso, loop_id))
+            _record_loop_audit(conn, tenant_id, "LOOP_TRIGGERED", loop_id, {"run_id": run_id, "actor_role": actor_role, "idempotency_key": idem_key})
+            return {
+                "success": True,
+                "run": {
+                    "id": run_id,
+                    "loop_id": loop_id,
+                    "status": "COMPLETED",
+                    "idempotency_key": idem_key,
+                    "trigger_type": "MCP",
+                    "created_at": now_iso,
+                },
+            }
+
+        elif tool_name == "pause_operational_loop":
+            actor_role = arguments.get("actor_role")
+            loop_id = arguments.get("loop_id")
+            reason = arguments.get("reason") or "Paused via MCP gateway"
+
+            verify_loop_role_access(conn, tenant_id, actor_role, action="PAUSE")
+
+            core_url = os.getenv("CORE_ENGINE_URL", "").strip().rstrip("/")
+            if core_url and requests is not None:
+                headers = _sign_core_auth_headers(tenant_id, actor_role)
+                resp = requests.post(
+                    f"{core_url}/api/loops/{loop_id}/pause",
+                    headers=headers,
+                    json={"reason": reason},
+                    timeout=10,
+                )
+                if resp.status_code == 403:
+                    raise SecurityPolicyException(resp.json().get("error", "Forbidden by Core Engine RBAC."))
+                resp.raise_for_status()
+                return resp.json()
+
+            _ensure_loop_tables(conn)
+            row = conn.execute("SELECT * FROM operational_loops WHERE id=?", (loop_id,)).fetchone()
+            if not row:
+                return {"success": False, "error": f"Operational loop '{loop_id}' not found."}
+            loop = dict(row)
+
+            verify_loop_role_access(
+                conn,
+                tenant_id,
+                actor_role,
+                target_domain=loop["domain"],
+                target_business_id=loop["business_id"],
+                action="PAUSE",
+            )
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "UPDATE operational_loops SET status='PAUSED', paused_at=? WHERE id=?",
+                (now_iso, loop_id),
+            )
+            _record_loop_audit(conn, tenant_id, "LOOP_PAUSED", loop_id, {"actor_role": actor_role, "reason": reason, "paused_at": now_iso})
+            return {
+                "success": True,
+                "loop_id": loop_id,
+                "status": "PAUSED",
+                "paused_at": now_iso,
+                "reason": reason,
+            }
 
         else:
             raise ValueError(f"Unknown MCP tool: {tool_name}")
