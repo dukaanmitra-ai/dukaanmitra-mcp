@@ -1,0 +1,26 @@
+name: DukaanMitra MCP CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pytest:
+    name: Python Pytest Verification
+    uses: dukaanmitra-ai/Dukaanmitra-MitraOS/.github/workflows/reusable-python-pytest.yml@eef8a01660629d0fce706088cd2e49eef0a78b78
+    with:
+      python_version: '3.11'
+      working_directory: '.'
+      requirements_file: 'requirements.txt'
+      cache_dependency_path: 'requirements.txt'
+      pytest_args: 'tests/ -v'
