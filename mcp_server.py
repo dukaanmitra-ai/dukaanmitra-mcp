@@ -3,13 +3,27 @@ DukaanMitra MCP Tool Gateway & Agent Interface
 Implements standard Model Context Protocol (MCP) typed tools with Zero Trust tenant scoping,
 policy checks, and maker-checker approval controls.
 """
-import json, sqlite3, os
+import base64
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+import time
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone, timedelta
+import requests
 from compliance_rules import validate_gstin, calculate_gst_breakdown, match_gstr2b, get_compliance_calendar
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
+MCP_GATEWAY_SECRET = os.getenv("MCP_GATEWAY_SECRET", "").strip()
+MCP_API_TOKEN = os.getenv("MCP_API_TOKEN", "").strip()
+PROPOSAL_API_BASE_URL = os.getenv(
+    "DUKAANMITRA_API_URL",
+    os.getenv("AI_SERVICES_URL", "http://localhost:8000"),
+).rstrip("/")
+VALID_ROLES = frozenset({"owner", "manager", "staff", "franchise_admin", "super_admin"})
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -283,7 +297,7 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
 # Model Context Protocol (MCP) Router & AI Plugin Gateway
 # ==============================================================================
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
 mcp_router = APIRouter(tags=["Model Context Protocol (MCP) & External AI Integration"])
@@ -295,6 +309,68 @@ class McpToolCallRequest(BaseModel):
 class McpListToolsRequest(BaseModel):
     cursor: Optional[str] = None
 
+
+def verify_mcp_request_auth(
+    authorization: Optional[str],
+    x_mcp_context: Optional[str],
+    x_mcp_signature: Optional[str],
+) -> Dict[str, Any]:
+    """
+    Requires either:
+    1. Signed MCP gateway context (X-MCP-Context + X-MCP-Signature using MCP_GATEWAY_SECRET), or
+    2. Bearer authentication (Authorization: Bearer <token>).
+    """
+    if x_mcp_context or x_mcp_signature:
+        secret = os.getenv("MCP_GATEWAY_SECRET", MCP_GATEWAY_SECRET).strip()
+        if not secret:
+            raise HTTPException(status_code=503, detail="MCP gateway signing secret is not configured.")
+        if not x_mcp_context or not x_mcp_signature:
+            raise HTTPException(status_code=401, detail="Incomplete signed MCP authentication headers.")
+        expected = hmac.new(secret.encode("utf-8"), x_mcp_context.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, x_mcp_signature.strip()):
+            raise HTTPException(status_code=401, detail="Invalid MCP gateway signature.")
+        try:
+            padded = x_mcp_context + "=" * (-len(x_mcp_context) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8"))
+        except Exception:
+            raise HTTPException(status_code=401, detail="Malformed MCP identity context.")
+
+        uid = str(payload.get("uid") or "").strip()
+        role = str(payload.get("role") or "").strip()
+        tenant_id = str(payload.get("tenant_id") or payload.get("shopId") or "").strip()
+        exp = payload.get("exp")
+        if not uid or role not in VALID_ROLES or not tenant_id:
+            raise HTTPException(status_code=403, detail="Incomplete or unauthorized MCP identity claims.")
+        if not isinstance(exp, (int, float)) or exp <= time.time():
+            raise HTTPException(status_code=401, detail="MCP identity context expired.")
+        return {
+            "auth_type": "signed",
+            "uid": uid,
+            "role": role,
+            "tenant_id": tenant_id,
+            "human_approved": bool(payload.get("human_approved", False)),
+            "bearer_token": (
+                authorization.split(" ", 1)[1].strip()
+                if authorization and authorization.startswith("Bearer ")
+                else None
+            ),
+        }
+
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        if not token:
+            raise HTTPException(status_code=401, detail="Empty Bearer token.")
+        expected_token = os.getenv("MCP_API_TOKEN", MCP_API_TOKEN).strip()
+        if expected_token and not hmac.compare_digest(token, expected_token):
+            raise HTTPException(status_code=401, detail="Invalid Bearer token.")
+        return {
+            "auth_type": "bearer",
+            "bearer_token": token,
+        }
+
+    raise HTTPException(status_code=401, detail="Authentication required: provide Bearer token or signed MCP context.")
+
+
 @mcp_router.get("/.well-known/ai-plugin.json")
 def get_ai_plugin_manifest():
     """Manifest for ChatGPT Custom Actions, Gemini Extensions, and Claude MCP Connect."""
@@ -303,8 +379,8 @@ def get_ai_plugin_manifest():
         "name_for_human": "DukaanMitra AI Business OS",
         "name_for_model": "dukaanmitra_business_os",
         "description_for_human": "Manage retail store inventory, record Udhaar Khata, and run WhatsApp marketing using DukaanMitra.",
-        "description_for_model": "Plugin and MCP toolset allowing users to manage MSME retail shops. Supports checking stockouts, recording voice/text Khata udhaar, running supplier Mandi price arbitrage, and sending WhatsApp offers via DukaanMitra.",
-        "auth": {"type": "none"},
+        "description_for_model": "Plugin and MCP toolset allowing users to manage MSME retail shops. Supports checking stockouts, staging voice/text Khata udhaar proposals for human approval, running supplier Mandi price arbitrage, and sending WhatsApp offers via DukaanMitra.",
+        "auth": {"type": "service_http", "authorization_type": "bearer"},
         "api": {
             "type": "openapi",
             "url": "https://api.dukaanmitra.in/openapi.json"
@@ -316,8 +392,13 @@ def get_ai_plugin_manifest():
 
 @mcp_router.post("/api/v1/mcp/tools/list")
 @mcp_router.get("/api/v1/mcp/tools/list")
-def list_mcp_tools():
-    """Returns available Model Context Protocol (MCP) tools for external LLM grounding."""
+def list_mcp_tools(
+    authorization: Optional[str] = Header(default=None),
+    x_mcp_context: Optional[str] = Header(default=None),
+    x_mcp_signature: Optional[str] = Header(default=None),
+):
+    """Returns available Model Context Protocol (MCP) tools for authenticated external LLM grounding."""
+    verify_mcp_request_auth(authorization, x_mcp_context, x_mcp_signature)
     extended_tools = list(MCP_TOOL_DEFINITIONS)
     extended_tools.extend([
         {
@@ -333,7 +414,7 @@ def list_mcp_tools():
         },
         {
             "name": "record_voice_transaction",
-            "description": "Processes voice or text bookkeeping command (e.g. 'Mishra ji ne 5kg daal udhaar li' or 'Sharma ji ne 500 jama kiye') and updates digital ledger.",
+            "description": "Stages a voice or text bookkeeping command (e.g. 'Mishra ji ne 5kg daal udhaar li' or 'Sharma ji ne 500 jama kiye') as a pending proposal requiring owner/manager approval.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -360,18 +441,78 @@ def list_mcp_tools():
         "protocolVersion": "2024-11-05",
         "serverInfo": {
             "name": "dukaanmitra-mcp-gateway",
-            "version": "1.0.0"
+            "version": "2.0.0"
         }
     }
 
 @mcp_router.post("/api/v1/mcp/tools/call")
-def call_mcp_tool(body: McpToolCallRequest):
-    """Executes a tool call submitted by Gemini, ChatGPT, Claude or Antigravity."""
+def call_mcp_tool(
+    body: McpToolCallRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_mcp_context: Optional[str] = Header(default=None),
+    x_mcp_signature: Optional[str] = Header(default=None),
+):
+    """Executes an authenticated MCP tool call, delegating voice khata mutations to the proposal-staging API."""
+    auth_info = verify_mcp_request_auth(authorization, x_mcp_context, x_mcp_signature)
     try:
-        # Check Core Brain tools
-        if body.tool_name in ["get_magic_insights", "record_voice_transaction", "get_supplier_mandi_arbitrage"]:
+        if body.tool_name == "record_voice_transaction":
+            tenant_id = (
+                auth_info["tenant_id"]
+                if auth_info.get("auth_type") == "signed"
+                else str(body.arguments.get("tenant_id") or "").strip()
+            )
+            voice_text = str(body.arguments.get("voice_text") or "").strip()
+            if not tenant_id:
+                raise HTTPException(status_code=400, detail="tenant_id is required.")
+            if not voice_text:
+                raise HTTPException(status_code=400, detail="voice_text is required.")
+
+            bearer = auth_info.get("bearer_token") or os.getenv("DUKAANMITRA_API_TOKEN", "").strip()
+            if not bearer:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Bearer token is required to delegate proposal staging.",
+                )
+
+            base_url = os.getenv(
+                "DUKAANMITRA_API_URL",
+                os.getenv("AI_SERVICES_URL", PROPOSAL_API_BASE_URL),
+            ).rstrip("/")
+            target_url = f"{base_url}/api/v1/core-brain/voice-bookkeeping/{tenant_id}"
+            resp = requests.post(
+                target_url,
+                json={"voice_text": voice_text},
+                headers={
+                    "Authorization": f"Bearer {bearer}",
+                    "Content-Type": "application/json",
+                },
+                timeout=15,
+            )
+            if resp.status_code in (401, 403):
+                raise HTTPException(status_code=resp.status_code, detail=resp.text)
+            if resp.status_code >= 400:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": f"Proposal staging failed ({resp.status_code}): {resp.text}"}],
+                }
+            staged = resp.json()
+            reply_text = staged.get("reply") or json.dumps(staged, ensure_ascii=False)
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": reply_text,
+                    "details": staged,
+                }]
+            }
+
+        # Check read-only Core Brain tools
+        if body.tool_name in ["get_magic_insights", "get_supplier_mandi_arbitrage"]:
             import core_brain
-            tenant_id = body.arguments.get("tenant_id", "default")
+            tenant_id = (
+                auth_info["tenant_id"]
+                if auth_info.get("auth_type") == "signed"
+                else body.arguments.get("tenant_id", "default")
+            )
             with get_db() as conn:
                 if body.tool_name == "get_magic_insights":
                     reorders = core_brain.CoreBrainEngine.detect_urgent_reorders(conn, tenant_id)
@@ -388,22 +529,22 @@ def call_mcp_tool(body: McpToolCallRequest):
                             }, ensure_ascii=False)
                         }]
                     }
-                elif body.tool_name == "record_voice_transaction":
-                    voice_text = body.arguments.get("voice_text", "")
-                    res = core_brain.VoiceBookkeepingParser.parse_speech_command(conn, tenant_id, voice_text)
-                    conn.commit()
-                    return {"content": [{"type": "text", "text": res["reply"], "details": res}]}
                 elif body.tool_name == "get_supplier_mandi_arbitrage":
                     arb = core_brain.SupplierRateAnalyzer.analyze_margins_and_savings(conn, tenant_id)
                     return {"content": [{"type": "text", "text": json.dumps(arb, ensure_ascii=False)}]}
 
-        res = execute_mcp_tool(body.tool_name, body.arguments)
+        args = dict(body.arguments)
+        if auth_info.get("auth_type") == "signed":
+            args["tenant_id"] = auth_info["tenant_id"]
+        res = execute_mcp_tool(body.tool_name, args)
         return {
             "content": [{
                 "type": "text",
                 "text": json.dumps(res, ensure_ascii=False)
             }]
         }
+    except HTTPException:
+        raise
     except Exception as e:
         return {
             "isError": True,
