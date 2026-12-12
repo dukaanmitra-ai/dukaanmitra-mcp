@@ -636,6 +636,42 @@ def execute_mcp_tool(
             "message": "Explicit human owner/manager approval is required before executing this sensitive operation.",
         }
 
+    if tool_name == "validate_gst_invoice":
+        s_val = validate_gstin(arguments["supplier_gstin"])
+        r_val = validate_gstin(arguments["recipient_gstin"])
+        if not s_val["valid"]:
+            return {"valid": False, "error": f"Supplier GSTIN error: {s_val['error']}"}
+        if not r_val["valid"]:
+            return {"valid": False, "error": f"Recipient GSTIN error: {r_val['error']}"}
+
+        breakdown = calculate_gst_breakdown(
+            supplier_state_code=s_val["state_code"],
+            recipient_state_code=r_val["state_code"],
+            taxable_value=arguments["taxable_value"],
+            rate_percent=arguments["gst_rate"],
+        )
+        return {
+            "valid": True,
+            "supplier": s_val,
+            "recipient": r_val,
+            "tax_breakdown": breakdown,
+        }
+
+    if tool_name == "reconcile_gstr2b":
+        pr = arguments.get("purchase_register", [])
+        g2b = arguments.get("gstr2b_records", [])
+        return match_gstr2b(pr, g2b)
+
+    if tool_name == "get_compliance_deadlines":
+        fy = str(arguments.get("financial_year", "2026-27"))
+        return {"financial_year": fy, "obligations": get_compliance_calendar(fy)}
+
+    if tool_name == "approve_purchase_order":
+        order_id = str(arguments.get("order_id") or "").strip()
+        action = str(arguments.get("action") or "").strip()
+        if not order_id or action not in ("approve", "reject"):
+            raise SecurityPolicyException("Invalid purchase order approval parameters.", status_code=400)
+
     tenant_id = context.tenant_id
     clean_idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
 
@@ -737,8 +773,6 @@ def execute_mcp_tool(
         elif tool_name == "approve_purchase_order":
             order_id = str(arguments.get("order_id") or "").strip()
             action = str(arguments.get("action") or "").strip()
-            if not order_id or action not in ("approve", "reject"):
-                raise SecurityPolicyException("Invalid purchase order approval parameters.", status_code=400)
 
             row = conn.execute(
                 "SELECT * FROM purchase_orders WHERE id=? AND business_id=?",
@@ -788,36 +822,6 @@ def execute_mcp_tool(
                 _save_idempotent_response(conn, clean_idem_key, tenant_id, tool_name, context.uid, result)
             conn.commit()
             return result
-
-        elif tool_name == "validate_gst_invoice":
-            s_val = validate_gstin(arguments["supplier_gstin"])
-            r_val = validate_gstin(arguments["recipient_gstin"])
-            if not s_val["valid"]:
-                return {"valid": False, "error": f"Supplier GSTIN error: {s_val['error']}"}
-            if not r_val["valid"]:
-                return {"valid": False, "error": f"Recipient GSTIN error: {r_val['error']}"}
-
-            breakdown = calculate_gst_breakdown(
-                supplier_state_code=s_val["state_code"],
-                recipient_state_code=r_val["state_code"],
-                taxable_value=arguments["taxable_value"],
-                rate_percent=arguments["gst_rate"],
-            )
-            return {
-                "valid": True,
-                "supplier": s_val,
-                "recipient": r_val,
-                "tax_breakdown": breakdown,
-            }
-
-        elif tool_name == "reconcile_gstr2b":
-            pr = arguments.get("purchase_register", [])
-            g2b = arguments.get("gstr2b_records", [])
-            return match_gstr2b(pr, g2b)
-
-        elif tool_name == "get_compliance_deadlines":
-            fy = str(arguments.get("financial_year", "2026-27"))
-            return {"financial_year": fy, "obligations": get_compliance_calendar(fy)}
 
         elif tool_name == "get_magic_insights":
             try:
