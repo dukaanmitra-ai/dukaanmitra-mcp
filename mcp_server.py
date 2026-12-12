@@ -3,19 +3,46 @@ DukaanMitra MCP Tool Gateway & Agent Interface
 Implements standard Model Context Protocol (MCP) typed tools with Zero Trust tenant scoping,
 policy checks, and maker-checker approval controls.
 """
-import json, sqlite3, os
+import json, sqlite3, os, threading
+from contextlib import contextmanager
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone, timedelta
 from compliance_rules import validate_gstin, calculate_gst_breakdown, match_gstr2b, get_compliance_calendar
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# SQLite WAL mode stores -wal and -shm sidecar files alongside DB_PATH.
+# DB_PATH must reside on a local filesystem; network filesystems (e.g. NFS/SMB) are unsupported for WAL.
 DB_PATH = os.getenv("DUKAANMITRA_DB", os.path.join(BASE_DIR, "dukaanmitra.db"))
 
+_wal_init_lock = threading.Lock()
+_wal_initialized_paths = set()
+
+@contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    """Yields a configured SQLite connection with WAL enabled once per resolved DB_PATH.
+
+    Automatically commits on normal exit, rolls back on exception, and always closes
+    the connection so database file descriptors are released immediately.
+    Note: WAL sidecar files (-wal, -shm) reside next to DB_PATH and require a local filesystem.
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+
+        resolved_db_path = DB_PATH if DB_PATH == ":memory:" else os.path.realpath(DB_PATH)
+        if resolved_db_path not in _wal_initialized_paths:
+            with _wal_init_lock:
+                if resolved_db_path not in _wal_initialized_paths:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    _wal_initialized_paths.add(resolved_db_path)
+
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 class SecurityPolicyException(Exception):
     pass
