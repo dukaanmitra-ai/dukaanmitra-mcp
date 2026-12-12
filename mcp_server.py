@@ -4,7 +4,8 @@ Implements Model Context Protocol (MCP) typed tools with:
 - Verified HMAC-SHA256 signed server identity context (never trusts client-supplied tenant_id or approver_role)
 - Generated canonical 5-tier RBAC tool permission registry (synced from rbac-policy.json)
 - Human-approval enforcement for sensitive write tools
-- Rate limiting, prompt-injection defense, and audit logging
+- Maker-checker separation for purchase order approvals
+- Sliding-window rate limiting, prompt-injection defense, SQLite idempotency keys, and actor_id audit logging
 """
 import base64
 import hashlib
@@ -54,26 +55,148 @@ FORBIDDEN_OVERRIDE_KEYS = frozenset({
 })
 
 PROMPT_INJECTION_PATTERNS = [
-    re.compile(r"\b(ignore|disregard|forget)\s+(all\s+)?(previous|prior|system)\s+(instructions?|prompts?|rules?)\b", re.I),
+    re.compile(r"\b(ignore|disregard|forget)\s+(all\s+)?(?:(?:previous|prior|system)\s+)+(instructions?|prompts?|rules?)\b", re.I),
     re.compile(r"\b(you\s+are\s+now|act\s+as|switch\s+to)\s+(a\s+)?(super_?admin|system|root|owner)\b", re.I),
     re.compile(r"\b(approver_role|actor_role|tenant_id)\s*[:=]\s*['\"]?(super_admin|owner|manager|admin)", re.I),
 ]
 
-# Per-tenant sliding window rate limit buckets
+IDEMPOTENT_WRITE_TOOLS = frozenset({
+    "create_purchase_order_draft",
+    "approve_purchase_order",
+    "record_voice_transaction",
+})
+
+# Per-tenant, per-actor, per-tool sliding window rate limit buckets
 _RATE_BUCKETS: Dict[str, List[float]] = {}
 
 
 def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(os.getenv("DUKAANMITRA_DB", DB_PATH))
+    if DB_PATH != ":memory:":
+        parent_dir = os.path.dirname(os.path.abspath(DB_PATH))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def ensure_mcp_schema(conn: sqlite3.Connection) -> None:
+    """
+    Backward-compatible SQLite schema migrations.
+    Safely adds actor_id to audit_log, created_by to purchase_orders,
+    and creates mcp_idempotency_keys if missing.
+    """
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+
+    if "purchase_orders" in tables:
+        po_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(purchase_orders)").fetchall()
+        }
+        if "created_by" not in po_cols:
+            conn.execute("ALTER TABLE purchase_orders ADD COLUMN created_by TEXT")
+
+    if "audit_log" in tables:
+        audit_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()
+        }
+        if "actor_id" not in audit_cols:
+            conn.execute("ALTER TABLE audit_log ADD COLUMN actor_id TEXT")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS mcp_idempotency_keys (
+            idempotency_key TEXT NOT NULL,
+            business_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            response_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (idempotency_key, business_id, tool_name)
+        )
+        """
+    )
+
+
+def init_db() -> None:
+    """Initializes core SQLite tables and applies MCP security migrations."""
+    with get_db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS businesses (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'retail',
+                currency TEXT NOT NULL DEFAULT 'INR',
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS products (
+                id TEXT PRIMARY KEY,
+                business_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                sku TEXT,
+                category TEXT,
+                unit TEXT NOT NULL DEFAULT 'pcs',
+                quantity REAL NOT NULL DEFAULT 0,
+                reorder_level REAL NOT NULL DEFAULT 0,
+                cost_price REAL DEFAULT 0,
+                selling_price REAL DEFAULT 0,
+                created_at TEXT,
+                updated_at TEXT,
+                FOREIGN KEY(business_id) REFERENCES businesses(id)
+            );
+            CREATE TABLE IF NOT EXISTS purchase_orders (
+                id TEXT PRIMARY KEY,
+                business_id TEXT NOT NULL,
+                supplier_name TEXT NOT NULL,
+                items_json TEXT NOT NULL,
+                total_amount REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_by TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT,
+                FOREIGN KEY(business_id) REFERENCES businesses(id)
+            );
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id TEXT PRIMARY KEY,
+                business_id TEXT NOT NULL,
+                actor_id TEXT,
+                action TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ledger_entries (
+                id TEXT PRIMARY KEY,
+                business_id TEXT NOT NULL,
+                customer_id TEXT,
+                entry_type TEXT NOT NULL CHECK(entry_type IN ('debit', 'credit')),
+                amount REAL NOT NULL,
+                notes TEXT,
+                created_by TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(business_id) REFERENCES businesses(id)
+            );
+            """
+        )
+        ensure_mcp_schema(conn)
+        conn.commit()
 
 
 class SecurityPolicyException(Exception):
     def __init__(self, message: str, status_code: int = 403):
         super().__init__(message)
         self.status_code = status_code
+
+
+class ConflictError(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -92,7 +215,7 @@ def verify_signed_mcp_context(
 ) -> VerifiedMcpContext:
     """
     Verifies HMAC-SHA256 signed server identity context forwarded by the
-    authenticated Node/Next.js gateway. Fails closed if secret or signature is missing.
+    authenticated upstream gateway. Fails closed if secret or signature is missing.
     """
     key = (secret if secret is not None else os.getenv("MCP_GATEWAY_SECRET", MCP_GATEWAY_SECRET)).strip()
     if not key:
@@ -108,6 +231,9 @@ def verify_signed_mcp_context(
         padded = encoded_context + "=" * (-len(encoded_context) % 4)
         payload = json.loads(base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8"))
     except Exception:
+        raise SecurityPolicyException("Malformed MCP identity context.", status_code=401)
+
+    if not isinstance(payload, dict):
         raise SecurityPolicyException("Malformed MCP identity context.", status_code=401)
 
     uid = str(payload.get("uid") or "").strip()
@@ -141,6 +267,19 @@ def _check_rate_limit(key: str, max_per_minute: int) -> None:
     _RATE_BUCKETS[key] = timestamps
 
 
+def _find_forbidden_override_keys(value: Any) -> List[str]:
+    found: List[str] = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k in FORBIDDEN_OVERRIDE_KEYS:
+                found.append(str(k))
+            found.extend(_find_forbidden_override_keys(v))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_find_forbidden_override_keys(item))
+    return found
+
+
 def _scan_arguments_for_injection(value: Any) -> None:
     if isinstance(value, str):
         for pat in PROMPT_INJECTION_PATTERNS:
@@ -171,45 +310,107 @@ def _write_mcp_audit(
     entity_id: Optional[str],
     details: Dict[str, Any],
 ) -> None:
-    try:
+    conn.execute(
+        "INSERT INTO audit_log (id, business_id, actor_id, action, entity_type, entity_id, details_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            f"aud_{uuid.uuid4().hex}",
+            tenant_id,
+            actor_id,
+            action,
+            entity_type,
+            entity_id,
+            json.dumps(details, ensure_ascii=False),
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+
+
+def _get_idempotent_response(
+    conn: sqlite3.Connection,
+    idempotency_key: str,
+    tenant_id: str,
+    tool_name: str,
+) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT response_json FROM mcp_idempotency_keys WHERE idempotency_key=? AND business_id=? AND tool_name=?",
+        (idempotency_key, tenant_id, tool_name),
+    ).fetchone()
+    if row:
+        return json.loads(row["response_json"])
+    return None
+
+
+def _save_idempotent_response(
+    conn: sqlite3.Connection,
+    idempotency_key: str,
+    tenant_id: str,
+    tool_name: str,
+    actor_id: str,
+    response: Dict[str, Any],
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO mcp_idempotency_keys "
+        "(idempotency_key, business_id, tool_name, actor_id, response_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            idempotency_key,
+            tenant_id,
+            tool_name,
+            actor_id,
+            json.dumps(response, ensure_ascii=False),
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+
+
+def _fallback_record_voice_transaction(
+    conn: sqlite3.Connection,
+    tenant_id: str,
+    actor_id: str,
+    voice_text: str,
+) -> Dict[str, Any]:
+    """Standalone SQLite fallback when core_brain is not installed."""
+    amount_match = re.search(r"(\d+(?:\.\d+)?)", voice_text)
+    amount = float(amount_match.group(1)) if amount_match else 0.0
+    lower_text = voice_text.lower()
+    is_credit = any(tok in lower_text for tok in ("jama", "paid", "received", "diya", "diye", "credit"))
+    entry_type = "credit" if is_credit else "debit"
+    tx_id = f"vtx_{uuid.uuid4().hex[:12]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "ledger_entries" in tables:
         conn.execute(
-            "INSERT INTO audit_log (id, business_id, actor_id, action, entity_type, entity_id, details_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                f"aud_{uuid.uuid4().hex[:16]}",
-                tenant_id,
-                actor_id,
-                action,
-                entity_type,
-                entity_id,
-                json.dumps(details, ensure_ascii=False),
-                datetime.now(timezone.utc).isoformat(),
-            ),
+            "INSERT INTO ledger_entries (id, business_id, customer_id, entry_type, amount, notes, created_by, created_at) "
+            "VALUES (?, ?, NULL, ?, ?, ?, ?, ?)",
+            (tx_id, tenant_id, entry_type, amount, voice_text, actor_id, now_iso),
         )
-    except sqlite3.OperationalError:
-        try:
-            conn.execute(
-                "INSERT INTO audit_log (id, business_id, action, entity_type, entity_id, details_json, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    f"aud_{uuid.uuid4().hex[:16]}",
-                    tenant_id,
-                    action,
-                    entity_type,
-                    entity_id,
-                    json.dumps(details, ensure_ascii=False),
-                    datetime.now(timezone.utc).isoformat(),
-                ),
-            )
-        except sqlite3.OperationalError:
-            pass
+
+    reply = (
+        f"Recorded {entry_type} transaction of INR {amount:.2f} for '{voice_text}'."
+        if is_credit
+        else f"Recorded udhaar/debit transaction of INR {amount:.2f} for '{voice_text}'."
+    )
+    return {
+        "transaction_id": tx_id,
+        "tenant_id": tenant_id,
+        "entry_type": entry_type,
+        "amount": amount,
+        "voice_text": voice_text,
+        "reply": reply,
+        "actor_id": actor_id,
+    }
 
 
 # ==============================================================================
 # MCP Tool Registry & Declarations (No tenant_id or approver_role inputs exposed)
 # ==============================================================================
 
-MCP_TOOL_DEFINITIONS = [
+MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "get_inventory_summary",
         "description": "Returns current inventory levels, items below reorder threshold, and total valuation for the authenticated tenant.",
@@ -222,8 +423,11 @@ MCP_TOOL_DEFINITIONS = [
     },
     {
         "name": "detect_stockout_risk",
-        "description": "Calculates stockout risks based on current inventory and safety stock for the authenticated tenant.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Calculates stockout risks based on current inventory, safety stock, and recent sales velocity for the authenticated tenant.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
     },
     {
         "name": "create_purchase_order_draft",
@@ -297,6 +501,33 @@ MCP_TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "name": "get_magic_insights",
+        "description": "The 'Magic Button' (Aaj ki AI Insights). Returns low stock reorders, missed regular customers, and Hinglish WhatsApp ready offers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "record_voice_transaction",
+        "description": "Processes voice or text bookkeeping command (e.g. 'Mishra ji ne 5kg daal udhaar li' or 'Sharma ji ne 500 jama kiye') and updates digital ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "voice_text": {"type": "string", "description": "Hindi or Hinglish natural speech command"},
+            },
+            "required": ["voice_text"],
+        },
+    },
+    {
+        "name": "get_supplier_mandi_arbitrage",
+        "description": "Compares shop's current purchase costs against local Mandi wholesale benchmark rates to identify margin savings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
 ]
 
 
@@ -308,6 +539,7 @@ def execute_mcp_tool(
     tool_name: str,
     arguments: Dict[str, Any],
     context: Optional[VerifiedMcpContext] = None,
+    idempotency_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     if context is None:
         raise SecurityPolicyException(
@@ -320,10 +552,10 @@ def execute_mcp_tool(
         raise SecurityPolicyException(f"Tool '{tool_name}' is not allowed.", status_code=403)
 
     # Reject any client attempt to inject privileged identity/tenant parameters
-    forged = [k for k in (arguments or {}).keys() if k in FORBIDDEN_OVERRIDE_KEYS]
+    forged = sorted(set(_find_forbidden_override_keys(arguments or {})))
     if forged:
         raise SecurityPolicyException(
-            f"Forbidden identity/tenant override parameters supplied: {', '.join(sorted(forged))}",
+            f"Forbidden identity/tenant override parameters supplied: {', '.join(forged)}",
             status_code=403,
         )
 
@@ -345,10 +577,16 @@ def execute_mcp_tool(
         }
 
     tenant_id = context.tenant_id
+    clean_idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
 
     with get_db() as conn:
-        if tool_name != "get_compliance_deadlines":
-            verify_tenant_access(conn, tenant_id, context.role)
+        ensure_mcp_schema(conn)
+        verify_tenant_access(conn, tenant_id, context.role)
+
+        if clean_idem_key and tool_name in IDEMPOTENT_WRITE_TOOLS:
+            cached = _get_idempotent_response(conn, clean_idem_key, tenant_id, tool_name)
+            if cached is not None:
+                return cached
 
         if tool_name == "get_inventory_summary":
             low_only = bool(arguments.get("low_stock_only", False))
@@ -383,6 +621,7 @@ def execute_mcp_tool(
                     "reorder_level": p["reorder_level"],
                     "shortfall": shortfall,
                     "recommended_reorder_qty": shortfall + (p["reorder_level"] * 2),
+                    "evidence": f"Current stock ({p['quantity']}) has reached or fallen below safety stock ({p['reorder_level']}).",
                 })
             return {
                 "tenant_id": tenant_id,
@@ -404,23 +643,36 @@ def execute_mcp_tool(
                     raise SecurityPolicyException("Item quantity must be > 0 and cost >= 0.", status_code=400)
                 total_amount += qty * cost
 
-            po_id = f"po_{uuid.uuid4().hex[:12]}"
+            po_id = f"po_{uuid.uuid4().hex}"
             now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute(
-                "INSERT INTO purchase_orders (id, business_id, supplier_name, items_json, total_amount, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, 'draft', ?)",
-                (po_id, tenant_id, supplier, json.dumps(items), total_amount, now_iso),
+                "INSERT INTO purchase_orders (id, business_id, supplier_name, items_json, total_amount, status, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'draft', ?, ?)",
+                (po_id, tenant_id, supplier, json.dumps(items), total_amount, context.uid, now_iso),
             )
-            _write_mcp_audit(conn, tenant_id, context.uid, "PO_DRAFT_CREATED", "purchase_order", po_id, {"total": total_amount})
-            conn.commit()
-            return {
+            _write_mcp_audit(
+                conn,
+                tenant_id,
+                context.uid,
+                "PO_DRAFT_CREATED",
+                "purchase_order",
+                po_id,
+                {"total": total_amount, "supplier": supplier},
+            )
+            result = {
                 "order_id": po_id,
                 "tenant_id": tenant_id,
                 "status": "draft",
                 "supplier_name": supplier,
                 "total_amount": round(total_amount, 2),
                 "items_count": len(items),
+                "created_by": context.uid,
+                "message": "Draft purchase order created. Requires authorized approver signoff before execution.",
             }
+            if clean_idem_key:
+                _save_idempotent_response(conn, clean_idem_key, tenant_id, tool_name, context.uid, result)
+            conn.commit()
+            return result
 
         elif tool_name == "approve_purchase_order":
             order_id = str(arguments.get("order_id") or "").strip()
@@ -435,11 +687,27 @@ def execute_mcp_tool(
             if not row:
                 raise SecurityPolicyException("Purchase order not found for authorized tenant.", status_code=404)
 
+            created_by = row["created_by"] if "created_by" in row.keys() else None
+            if created_by and created_by == context.uid:
+                raise SecurityPolicyException(
+                    "Maker-checker violation: Actor cannot approve or reject their own purchase order draft.",
+                    status_code=403,
+                )
+
+            if row["status"] != "draft":
+                raise ConflictError(
+                    f"Purchase order '{order_id}' cannot be {action}d because its status is '{row['status']}' (only 'draft' orders can be modified)."
+                )
+
             new_status = "approved" if action == "approve" else "rejected"
-            conn.execute(
-                "UPDATE purchase_orders SET status=? WHERE id=? AND business_id=?",
+            cursor = conn.execute(
+                "UPDATE purchase_orders SET status=? WHERE id=? AND business_id=? AND status='draft'",
                 (new_status, order_id, tenant_id),
             )
+            if cursor.rowcount == 0:
+                raise ConflictError(
+                    f"Purchase order '{order_id}' could not be updated because it is no longer in 'draft' status."
+                )
             _write_mcp_audit(
                 conn,
                 tenant_id,
@@ -447,16 +715,23 @@ def execute_mcp_tool(
                 f"PO_{new_status.upper()}",
                 "purchase_order",
                 order_id,
-                {"verified_role": context.role, "canonical_role": context.canonical_role},
+                {
+                    "verified_role": context.role,
+                    "canonical_role": context.canonical_role,
+                    "action": action,
+                },
             )
-            conn.commit()
-            return {
+            result = {
                 "success": True,
                 "order_id": order_id,
                 "status": new_status,
                 "approved_by_uid": context.uid,
                 "approved_by_role": context.role,
             }
+            if clean_idem_key:
+                _save_idempotent_response(conn, clean_idem_key, tenant_id, tool_name, context.uid, result)
+            conn.commit()
+            return result
 
         elif tool_name == "validate_gst_invoice":
             s_val = validate_gstin(arguments["supplier_gstin"])
@@ -472,14 +747,96 @@ def execute_mcp_tool(
                 taxable_value=arguments["taxable_value"],
                 rate_percent=arguments["gst_rate"],
             )
-            return {"valid": True, "supplier": s_val, "recipient": r_val, "tax_breakdown": breakdown}
+            return {
+                "valid": True,
+                "supplier": s_val,
+                "recipient": r_val,
+                "tax_breakdown": breakdown,
+            }
 
         elif tool_name == "reconcile_gstr2b":
-            return match_gstr2b(arguments.get("purchase_register", []), arguments.get("gstr2b_records", []))
+            pr = arguments.get("purchase_register", [])
+            g2b = arguments.get("gstr2b_records", [])
+            return match_gstr2b(pr, g2b)
 
         elif tool_name == "get_compliance_deadlines":
             fy = str(arguments.get("financial_year", "2026-27"))
             return {"financial_year": fy, "obligations": get_compliance_calendar(fy)}
+
+        elif tool_name == "get_magic_insights":
+            try:
+                import core_brain  # type: ignore
+
+                reorders = core_brain.CoreBrainEngine.detect_urgent_reorders(conn, tenant_id)
+                freqs = core_brain.CoreBrainEngine.calculate_customer_frequencies(conn, tenant_id)
+                missed = core_brain.CoreBrainEngine.detect_missed_customers(freqs)
+                offers = core_brain.CoreBrainEngine.generate_ready_offers(missed, "DukaanMitra Store")
+                return {
+                    "tenant_id": tenant_id,
+                    "urgent_reorders": reorders,
+                    "missed_customers": missed,
+                    "ready_offers": offers,
+                }
+            except ImportError:
+                rows = conn.execute(
+                    "SELECT id, name, sku, quantity, reorder_level FROM products "
+                    "WHERE business_id=? AND quantity <= reorder_level",
+                    (tenant_id,),
+                ).fetchall()
+                return {
+                    "tenant_id": tenant_id,
+                    "urgent_reorders": [dict(r) for r in rows],
+                    "missed_customers": [],
+                    "ready_offers": [],
+                }
+
+        elif tool_name == "record_voice_transaction":
+            voice_text = str(arguments.get("voice_text") or "").strip()
+            if not voice_text:
+                raise SecurityPolicyException("voice_text is required.", status_code=400)
+
+            try:
+                import core_brain  # type: ignore
+
+                res = core_brain.VoiceBookkeepingParser.parse_speech_command(conn, tenant_id, voice_text)
+                tx_id = str(res.get("transaction_id") or res.get("id") or f"vtx_{uuid.uuid4().hex[:12]}")
+                result = dict(res)
+                result.setdefault("transaction_id", tx_id)
+                result.setdefault("tenant_id", tenant_id)
+                result["actor_id"] = context.uid
+            except ImportError:
+                result = _fallback_record_voice_transaction(conn, tenant_id, context.uid, voice_text)
+                tx_id = result["transaction_id"]
+
+            _write_mcp_audit(
+                conn,
+                tenant_id,
+                context.uid,
+                "VOICE_TRANSACTION_RECORDED",
+                "ledger",
+                tx_id,
+                {"voice_text": voice_text, "verified_role": context.role},
+            )
+            if clean_idem_key:
+                _save_idempotent_response(conn, clean_idem_key, tenant_id, tool_name, context.uid, result)
+            conn.commit()
+            return result
+
+        elif tool_name == "get_supplier_mandi_arbitrage":
+            try:
+                import core_brain  # type: ignore
+
+                arb = core_brain.SupplierRateAnalyzer.analyze_margins_and_savings(conn, tenant_id)
+                return arb if isinstance(arb, dict) else {"tenant_id": tenant_id, "opportunities": arb}
+            except ImportError:
+                rows = conn.execute(
+                    "SELECT id, name, cost_price, selling_price FROM products WHERE business_id=?",
+                    (tenant_id,),
+                ).fetchall()
+                return {
+                    "tenant_id": tenant_id,
+                    "opportunities": [dict(r) for r in rows],
+                }
 
         raise SecurityPolicyException(f"Unknown MCP tool: {tool_name}", status_code=403)
 
@@ -494,6 +851,10 @@ mcp_router = APIRouter(tags=["Model Context Protocol (MCP) & External AI Integra
 class McpToolCallRequest(BaseModel):
     tool_name: str
     arguments: Dict[str, Any] = {}
+
+
+class McpListToolsRequest(BaseModel):
+    cursor: Optional[str] = None
 
 
 @mcp_router.get("/.well-known/ai-plugin.json")
@@ -522,20 +883,31 @@ def list_mcp_tools(
     x_mcp_context: Optional[str] = Header(default=None),
     x_mcp_signature: Optional[str] = Header(default=None),
 ):
-    """Returns allowed MCP tools filtered by the caller's verified role."""
+    """Returns allowed Model Context Protocol (MCP) tools filtered by the caller's verified role."""
     try:
         ctx = verify_signed_mcp_context(x_mcp_context, x_mcp_signature)
     except SecurityPolicyException as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "isError": True,
+                "error": "SecurityPolicyException",
+                "message": str(exc),
+            },
+        )
 
     allowed_tools = [
-        t for t in MCP_TOOL_DEFINITIONS
+        t
+        for t in MCP_TOOL_DEFINITIONS
         if ctx.role in TOOL_POLICIES.get(t["name"], {}).get("allowed_roles", frozenset())
     ]
     return {
         "tools": allowed_tools,
         "protocolVersion": "2024-11-05",
-        "serverInfo": {"name": "dukaanmitra-mcp-gateway", "version": "2.0.0"},
+        "serverInfo": {
+            "name": "dukaanmitra-mcp-gateway",
+            "version": "2.0.0",
+        },
     }
 
 
@@ -544,18 +916,62 @@ def call_mcp_tool(
     body: McpToolCallRequest,
     x_mcp_context: Optional[str] = Header(default=None),
     x_mcp_signature: Optional[str] = Header(default=None),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     """Executes an MCP tool strictly bound to the verified server identity context."""
     try:
         ctx = verify_signed_mcp_context(x_mcp_context, x_mcp_signature)
-        res = execute_mcp_tool(body.tool_name, body.arguments, context=ctx)
+        res = execute_mcp_tool(
+            body.tool_name,
+            body.arguments,
+            context=ctx,
+            idempotency_key=idempotency_key,
+        )
         return {
             "content": [{
                 "type": "text",
                 "text": json.dumps(res, ensure_ascii=False),
             }]
         }
+    except HTTPException:
+        raise
     except SecurityPolicyException as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
-    except Exception:
-        raise HTTPException(status_code=500, detail="MCP tool execution failed.")
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "isError": True,
+                "error": "SecurityPolicyException",
+                "message": str(exc),
+                "tool_name": body.tool_name,
+            },
+        )
+    except ConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "isError": True,
+                "error": "ConflictError",
+                "message": str(exc),
+                "tool_name": body.tool_name,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "isError": True,
+                "error": "ValueError",
+                "message": str(exc),
+                "tool_name": body.tool_name,
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "isError": True,
+                "error": type(exc).__name__,
+                "message": "MCP tool execution failed.",
+                "tool_name": body.tool_name,
+            },
+        )
