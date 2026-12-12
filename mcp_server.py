@@ -138,7 +138,58 @@ MCP_TOOL_DEFINITIONS = [
 # MCP Tool Execution Functions
 # ==============================================================================
 
+STATEFUL_MCP_TOOLS = {
+    "get_inventory_summary",
+    "detect_stockout_risk",
+    "create_purchase_order_draft",
+    "approve_purchase_order",
+}
+
+
 def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    if tool_name == "validate_gst_invoice":
+        s_val = validate_gstin(arguments["supplier_gstin"])
+        r_val = validate_gstin(arguments["recipient_gstin"])
+        if not s_val["valid"]:
+            return {"valid": False, "error": f"Supplier GSTIN error: {s_val['error']}"}
+        if not r_val["valid"]:
+            return {"valid": False, "error": f"Recipient GSTIN error: {r_val['error']}"}
+
+        breakdown = calculate_gst_breakdown(
+            supplier_state_code=s_val["state_code"],
+            recipient_state_code=r_val["state_code"],
+            taxable_value=arguments["taxable_value"],
+            rate_percent=arguments["gst_rate"]
+        )
+        return {
+            "valid": True,
+            "supplier": s_val,
+            "recipient": r_val,
+            "tax_breakdown": breakdown
+        }
+
+    elif tool_name == "reconcile_gstr2b":
+        pr = arguments.get("purchase_register", [])
+        g2b = arguments.get("gstr2b_records", [])
+        result = match_gstr2b(pr, g2b)
+        return result
+
+    elif tool_name == "get_compliance_deadlines":
+        fy = arguments.get("financial_year", "2026-27")
+        calendar = get_compliance_calendar(fy)
+        return {"financial_year": fy, "obligations": calendar}
+
+    elif tool_name == "approve_purchase_order":
+        role = arguments.get("approver_role", "")
+        if role not in ["owner", "manager"]:
+            return {
+                "success": False,
+                "error": f"Security Policy Violation: Approvals require 'owner' or 'manager' role. Actor has '{role}'."
+            }
+
+    elif tool_name not in STATEFUL_MCP_TOOLS:
+        raise ValueError(f"Unknown MCP tool: {tool_name}")
+
     with get_db() as conn:
         tenant_id = arguments.get("tenant_id")
         if tenant_id:
@@ -218,12 +269,6 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
             action = arguments["action"]
             role = arguments.get("approver_role", "")
 
-            if role not in ["owner", "manager"]:
-                return {
-                    "success": False,
-                    "error": f"Security Policy Violation: Approvals require 'owner' or 'manager' role. Actor has '{role}'."
-                }
-
             row = conn.execute("SELECT * FROM purchase_orders WHERE id=? AND business_id=?", (order_id, tenant_id)).fetchone()
             if not row:
                 return {"success": False, "error": f"Purchase order '{order_id}' not found."}
@@ -242,41 +287,6 @@ def execute_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
                 "status": new_status,
                 "approved_by_role": role
             }
-
-        elif tool_name == "validate_gst_invoice":
-            s_val = validate_gstin(arguments["supplier_gstin"])
-            r_val = validate_gstin(arguments["recipient_gstin"])
-            if not s_val["valid"]:
-                return {"valid": False, "error": f"Supplier GSTIN error: {s_val['error']}"}
-            if not r_val["valid"]:
-                return {"valid": False, "error": f"Recipient GSTIN error: {r_val['error']}"}
-
-            breakdown = calculate_gst_breakdown(
-                supplier_state_code=s_val["state_code"],
-                recipient_state_code=r_val["state_code"],
-                taxable_value=arguments["taxable_value"],
-                rate_percent=arguments["gst_rate"]
-            )
-            return {
-                "valid": True,
-                "supplier": s_val,
-                "recipient": r_val,
-                "tax_breakdown": breakdown
-            }
-
-        elif tool_name == "reconcile_gstr2b":
-            pr = arguments.get("purchase_register", [])
-            g2b = arguments.get("gstr2b_records", [])
-            result = match_gstr2b(pr, g2b)
-            return result
-
-        elif tool_name == "get_compliance_deadlines":
-            fy = arguments.get("financial_year", "2026-27")
-            calendar = get_compliance_calendar(fy)
-            return {"financial_year": fy, "obligations": calendar}
-
-        else:
-            raise ValueError(f"Unknown MCP tool: {tool_name}")
 
 
 # ==============================================================================
