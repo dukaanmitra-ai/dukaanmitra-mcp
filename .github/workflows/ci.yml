@@ -1,0 +1,40 @@
+name: DukaanMitra MCP CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-rbac-and-test:
+    name: RBAC Schema Sync & Pytest Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt httpx
+
+      - name: Verify Canonical RBAC Schema Sync
+        run: |
+          python3 scripts/generate_rbac.py --check
+
+      - name: Run MCP Tests
+        run: |
+          pytest -v

@@ -1,0 +1,388 @@
+{
+  "$schema": "https://dukaanmitra.in/schemas/rbac-policy.v1.json",
+  "version": "1.0.0",
+  "defaultSelfRegistrationRole": "client",
+  "canonicalRoles": [
+    "super_admin",
+    "sales_rep",
+    "delivery_lead",
+    "finance",
+    "client"
+  ],
+  "legacyRoleAliases": {
+    "owner": "client",
+    "staff": "client",
+    "manager": "delivery_lead",
+    "franchise_admin": "sales_rep",
+    "operator": "delivery_lead",
+    "merchant": "client",
+    "superadmin": "super_admin"
+  },
+  "sandboxLegacyRoleAliases": {
+    "operations": "delivery_lead",
+    "support": "sales_rep",
+    "developer": "super_admin"
+  },
+  "platformPermissions": [
+    "shop:read",
+    "shop:update",
+    "shop:delete",
+    "ledger:read",
+    "ledger:write",
+    "customer:read",
+    "customer:write",
+    "insights:read",
+    "insights:delete",
+    "ai:invoke",
+    "ai:approve_action",
+    "whatsapp:send",
+    "billing:manage",
+    "admin:metrics",
+    "admin:shops"
+  ],
+  "rolePermissions": {
+    "super_admin": [
+      "shop:read",
+      "shop:update",
+      "shop:delete",
+      "ledger:read",
+      "ledger:write",
+      "customer:read",
+      "customer:write",
+      "insights:read",
+      "insights:delete",
+      "ai:invoke",
+      "ai:approve_action",
+      "whatsapp:send",
+      "billing:manage",
+      "admin:metrics",
+      "admin:shops"
+    ],
+    "finance": [
+      "shop:read",
+      "ledger:read",
+      "customer:read",
+      "insights:read",
+      "ai:invoke",
+      "ai:approve_action",
+      "billing:manage",
+      "admin:metrics",
+      "admin:shops"
+    ],
+    "sales_rep": [
+      "shop:read",
+      "ledger:read",
+      "customer:read",
+      "insights:read",
+      "ai:invoke",
+      "admin:metrics",
+      "admin:shops"
+    ],
+    "delivery_lead": [
+      "shop:read",
+      "customer:read",
+      "insights:read",
+      "ai:invoke",
+      "admin:shops"
+    ],
+    "client": [
+      "shop:read",
+      "shop:update",
+      "ledger:read",
+      "ledger:write",
+      "customer:read",
+      "customer:write",
+      "insights:read",
+      "insights:delete",
+      "ai:invoke",
+      "ai:approve_action",
+      "whatsapp:send",
+      "billing:manage"
+    ]
+  },
+  "legacyRolePermissionOverrides": {
+    "staff": [
+      "shop:read",
+      "ledger:read",
+      "ledger:write",
+      "customer:read",
+      "customer:write",
+      "insights:read",
+      "ai:invoke"
+    ]
+  },
+  "platformAdminRoles": [
+    "super_admin",
+    "finance",
+    "sales_rep",
+    "delivery_lead"
+  ],
+  "crossTenantReadRoles": [
+    "super_admin",
+    "finance",
+    "sales_rep",
+    "delivery_lead"
+  ],
+  "shopOwnerCanonicalRoles": [
+    "super_admin",
+    "client"
+  ],
+  "shopOwnerExcludedLegacyRoles": [
+    "staff"
+  ],
+  "firestore": {
+    "shopMemberRoles": [
+      "client",
+      "owner",
+      "staff",
+      "merchant"
+    ],
+    "shopOwnerRoles": [
+      "client",
+      "owner",
+      "merchant"
+    ]
+  },
+  "mcpTools": {
+    "get_inventory_summary": {
+      "access": "read",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "finance",
+        "sales_rep",
+        "delivery_lead",
+        "client"
+      ],
+      "excludedLegacyRoles": [],
+      "extraLegacyRoles": [],
+      "requiresHumanApproval": false,
+      "maxPerMinute": 30
+    },
+    "detect_stockout_risk": {
+      "access": "read",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "finance",
+        "sales_rep",
+        "delivery_lead",
+        "client"
+      ],
+      "excludedLegacyRoles": [],
+      "extraLegacyRoles": [],
+      "requiresHumanApproval": false,
+      "maxPerMinute": 20
+    },
+    "create_purchase_order_draft": {
+      "access": "write",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "delivery_lead",
+        "client"
+      ],
+      "excludedLegacyRoles": [],
+      "extraLegacyRoles": [],
+      "requiresHumanApproval": false,
+      "maxPerMinute": 10
+    },
+    "approve_purchase_order": {
+      "access": "write",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "finance",
+        "client"
+      ],
+      "excludedLegacyRoles": [
+        "staff"
+      ],
+      "extraLegacyRoles": [
+        "manager"
+      ],
+      "requiresHumanApproval": true,
+      "maxPerMinute": 10
+    },
+    "validate_gst_invoice": {
+      "access": "read",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "finance",
+        "sales_rep",
+        "delivery_lead",
+        "client"
+      ],
+      "excludedLegacyRoles": [],
+      "extraLegacyRoles": [],
+      "requiresHumanApproval": false,
+      "maxPerMinute": 30
+    },
+    "reconcile_gstr2b": {
+      "access": "read",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "finance",
+        "client"
+      ],
+      "excludedLegacyRoles": [
+        "staff"
+      ],
+      "extraLegacyRoles": [
+        "manager"
+      ],
+      "requiresHumanApproval": false,
+      "maxPerMinute": 15
+    },
+    "get_compliance_deadlines": {
+      "access": "read",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "finance",
+        "sales_rep",
+        "delivery_lead",
+        "client"
+      ],
+      "excludedLegacyRoles": [],
+      "extraLegacyRoles": [],
+      "requiresHumanApproval": false,
+      "maxPerMinute": 30
+    },
+    "get_magic_insights": {
+      "access": "read",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "finance",
+        "sales_rep",
+        "delivery_lead",
+        "client"
+      ],
+      "excludedLegacyRoles": [],
+      "extraLegacyRoles": [],
+      "requiresHumanApproval": false,
+      "maxPerMinute": 15
+    },
+    "record_voice_transaction": {
+      "access": "write",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "client"
+      ],
+      "excludedLegacyRoles": [],
+      "extraLegacyRoles": [
+        "manager"
+      ],
+      "requiresHumanApproval": true,
+      "maxPerMinute": 20
+    },
+    "get_supplier_mandi_arbitrage": {
+      "access": "read",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "finance",
+        "delivery_lead",
+        "client"
+      ],
+      "excludedLegacyRoles": [
+        "staff"
+      ],
+      "extraLegacyRoles": [],
+      "requiresHumanApproval": false,
+      "maxPerMinute": 15
+    },
+    "add_ledger_entry_proposal": {
+      "access": "write",
+      "allowedCanonicalRoles": [
+        "super_admin",
+        "client"
+      ],
+      "excludedLegacyRoles": [],
+      "extraLegacyRoles": [],
+      "requiresHumanApproval": true,
+      "maxPerMinute": 20
+    }
+  },
+  "sandbox": {
+    "allAgents": [
+      "inventory",
+      "procurement",
+      "pricing",
+      "marketing",
+      "shopping",
+      "credit_recovery"
+    ],
+    "roleAgentAllowlist": {
+      "super_admin": [
+        "inventory",
+        "procurement",
+        "pricing",
+        "marketing",
+        "shopping",
+        "credit_recovery"
+      ],
+      "finance": [
+        "inventory",
+        "procurement",
+        "pricing",
+        "marketing",
+        "shopping",
+        "credit_recovery"
+      ],
+      "delivery_lead": [
+        "inventory",
+        "procurement",
+        "pricing",
+        "marketing",
+        "shopping"
+      ],
+      "sales_rep": [
+        "inventory",
+        "marketing",
+        "shopping"
+      ],
+      "client": [
+        "inventory",
+        "procurement",
+        "pricing",
+        "marketing",
+        "shopping",
+        "credit_recovery"
+      ]
+    },
+    "legacyRoleAgentOverrides": {
+      "staff": [
+        "inventory",
+        "marketing",
+        "shopping"
+      ],
+      "manager": [
+        "inventory",
+        "procurement",
+        "pricing",
+        "marketing",
+        "shopping",
+        "credit_recovery"
+      ],
+      "franchise_admin": [
+        "inventory",
+        "procurement",
+        "pricing",
+        "marketing",
+        "shopping",
+        "credit_recovery"
+      ],
+      "operator": [
+        "inventory",
+        "procurement",
+        "pricing",
+        "marketing",
+        "shopping",
+        "credit_recovery"
+      ]
+    },
+    "approverCanonicalRoles": [
+      "super_admin",
+      "finance",
+      "client"
+    ],
+    "approverExcludedLegacyRoles": [
+      "staff"
+    ]
+  }
+}
